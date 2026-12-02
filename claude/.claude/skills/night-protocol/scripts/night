@@ -242,8 +242,24 @@ cmd_verify() {
       say "NOTE working tree has changes outside every step:"
       gdiff --stat "$expect" "$wt" | sed 's/^/   /'
    fi
-   [[ $(git rev-parse 'HEAD^{tree}') == "$(base_tree "$dir")" ]] ||
-      say "NOTE HEAD moved since the base; 'night commit' needs HEAD back on the base tree"
+   head_state "$dir"
+}
+
+# Where HEAD stands against the night: on the base, on a step (a partial 'night commit', which resumes
+# after it), or elsewhere (day-time commits on top: 'night commit' refuses). Silent on the base.
+head_state() {
+   local dir=$1 head_tree held last
+   head_tree=$(git rev-parse 'HEAD^{tree}')
+   [[ $head_tree == "$(base_tree "$dir")" ]] && return 0
+   held=$(awk -v t="$head_tree" '$3 == t { s = $1 } END { print s }' "$dir/chain")
+   last=$(tail -n 1 "$dir/chain" | cut -d' ' -f1)
+   if [[ -z $held ]]; then
+      say "NOTE HEAD is neither the base nor a step: 'night commit' will refuse (it would revert later commits)"
+   elif [[ $held == "$last" ]]; then
+      say "NOTE HEAD holds the last step, $held: every step is committed"
+   else
+      say "NOTE HEAD holds $held (a partial commit): 'night commit' resumes after it"
+   fi
 }
 
 cmd_status() {
@@ -270,7 +286,7 @@ cmd_status() {
 }
 
 cmd_commit() {
-   local dry=0 dir head_tree start=0 i=0 step prev tree
+   local dry=0 dir head_tree start=0 i=0 step prev tree held=""
    [[ ${1:-} == --dry-run ]] && dry=1
    if ((!dry)) && ! [[ -t 0 && -t 1 ]]; then
       die "commit runs only from the owner's terminal (agents never commit; use --dry-run)"
@@ -283,10 +299,14 @@ cmd_commit() {
    if [[ $head_tree != "$(base_tree "$dir")" ]]; then
       while read -r step prev tree; do
          i=$((i + 1))
-         [[ $tree == "$head_tree" ]] && start=$i
+         [[ $tree == "$head_tree" ]] && { start=$i; held=$step; }
       done < "$dir/chain"
       ((start)) || die "HEAD is neither the base nor a step: the steps would revert later commits"
-      say "resuming after step $start"
+      if ((start == i)); then
+         say "every step is already committed (HEAD holds $held)"
+      else
+         say "resuming after $held"
+      fi
    fi
    i=0
    while read -r step prev tree; do
