@@ -1,0 +1,2 @@
+# The .agents/skills entry links the whole adapter directory for Codex discovery.
+^/skills$

@@ -1,6 +1,6 @@
 ---
 name: delegate
-description: Hand one self-contained, mechanically checkable coding task from this Claude Code session (the orchestrator) to a cheaper executor - pi running a local model (Qwen3.8-27B on Ollama by default; llama.cpp or ik_llama) or a cloud model, or opencode (--harness opencode) for OpenCode Zen/Go models - in a throwaway git clone, then judge the returned patch and check result instead of the executor's report. Use when the owner says "delegate this", "let the local model / qwen / pi / deepseek / opencode / nemotron do it", "use the executor", "orchestrate with a local executor", or when a task is mechanical (rename, boilerplate, spec-driven edit, test scaffolding) and a command can verify it. Not for design, debugging root causes, numerics or anything whose correctness a command cannot check.
+description: Delegate a bounded, mechanically checkable coding task to pi or opencode in a throwaway git clone, then review the patch and rerun its check. Use for explicit executor requests ("let qwen do it", "delegate this") or spec-driven edits such as renames, boilerplate and test scaffolding. Keep design, root-cause debugging and numerical kernels in the main session.
 ---
 
 # Delegate
@@ -11,7 +11,7 @@ words are a T0 claim; the patch and the check result are the evidence.
 
 ## When to delegate
 
-All three must hold, otherwise do the work yourself or use a Claude subagent:
+All three must hold. Otherwise keep the task in the main session:
 
 1. **Mechanical**: the what and the where are already decided (a rename, boilerplate from a pattern,
    applying a spec you wrote, converting a file's format, adding tests to a stated contract).
@@ -59,7 +59,8 @@ the model that did the work, to the owner. Use `--model` only to pin one model o
 | `--tools LIST` | Restrict pi's tools, e.g. `read,edit` for a no-shell task |
 | `--keep` | Keep the clone (`workdir` in the result) to inspect a failure; a plain directory, `rm -rf` it after |
 
-Run it in the foreground for short tasks; for long ones use `run_in_background` and keep working.
+Run short tasks in the foreground. For a long run, use a background Bash task in Claude Code
+or a yielded shell command in Codex. Retain the job or session ID and collect its final JSON and exit status.
 The local model runs one task at a time (one GPU set), so do not fan out local runs in parallel.
 
 ## Read the result

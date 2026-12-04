@@ -1,0 +1,35 @@
+# Sourced after claude_code and its per-host model overrides.
+codex-research() {
+    codex --profile research "$@"
+}
+
+codex-account() {
+    local seat="${1:-}" file
+    if [[ ! "$seat" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]]; then
+        printf 'Usage: codex-account NAME [login | login status | resume | ...]\n' >&2
+        return 2
+    fi
+    shift
+    local dir="$HOME/.codex-accounts/$seat"
+    (umask 077 && mkdir -p -- "$dir") || return 1
+    for file in AGENTS.md research.config.toml; do
+        if [[ ! -f "$HOME/.codex/$file" ]]; then
+            printf 'Missing ~/.codex/%s. Deploy the codex package first.\n' "$file" >&2
+            return 1
+        fi
+        if [[ ! "$dir/$file" -ef "$HOME/.codex/$file" ]]; then
+            ln -sT -- "$HOME/.codex/$file" "$dir/$file" || return 1
+        fi
+    done
+    local -a options=(-c 'cli_auth_credentials_store="file"')
+    case "${1:-}" in
+        login|logout) ;;
+        *) options+=(--no-daemon --profile research) ;;
+    esac
+    CODEX_HOME="$dir" codex "${options[@]}" "$@"
+}
+
+codex-local() {
+    local model="${CODEX_LOCAL_MODEL:-${OLLAMA_DEFAULT_MODEL:-qwen2.5-coder:7b}}"
+    codex --profile research --oss --local-provider ollama --model "$model" "$@"
+}

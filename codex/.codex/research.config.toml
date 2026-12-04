@@ -1,0 +1,18 @@
+# Portable research settings. Codex owns config.toml and its project trust entries.
+project_doc_fallback_filenames = ["CLAUDE.md"]
+model_reasoning_effort = "high"
+
+[features]
+tui_extensions_statusline = true
+
+[tui]
+status_line_provider = { server = "research-status", tool = "statusline" }
+status_line = ["model", "current-dir", "git-branch", "context-used", "total-input-tokens", "total-output-tokens"]
+
+[tui.model_availability_nux]
+"gpt-6.1-sol" = 1
+
+[mcp_servers.research-status]
+command = "sh"
+args = ["-c", 'exec python3 -I "$HOME/.codex/statusline.py"']
+env_vars = ["CODEX_HOME"]

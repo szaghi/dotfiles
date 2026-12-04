@@ -23,8 +23,8 @@
 
 >#### [Documentation](https://szaghi.github.io/dotfiles/)
 > The [fresh install](https://szaghi.github.io/dotfiles/guide/installation), [how it works](https://szaghi.github.io/dotfiles/guide/dotify),
-> every [package](https://szaghi.github.io/dotfiles/packages/bash), the [Claude Code setup](https://szaghi.github.io/dotfiles/claude/)
-> and the [cookbook](https://szaghi.github.io/dotfiles/guide/cookbook) are on the
+> every [package](https://szaghi.github.io/dotfiles/packages/bash), the [Claude Code setup](https://szaghi.github.io/dotfiles/claude/),
+> the [Codex research setup](https://szaghi.github.io/dotfiles/packages/codex), and the [cookbook](https://szaghi.github.io/dotfiles/guide/cookbook) are on the
 > [dotfiles website](https://szaghi.github.io/dotfiles/).
 
 ---

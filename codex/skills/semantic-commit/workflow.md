@@ -1,0 +1,1 @@
+../../../claude/.claude/commands/semantic-commit.md

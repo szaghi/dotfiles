@@ -2,7 +2,7 @@
 set -euo pipefail
 
 DOT="$(cd "$(dirname "$0")" && pwd)"
-PACKAGES=(bash vim nvim git claude modules python scripts miscellanea ssh tmux)
+PACKAGES=(bash vim nvim git claude codex modules python scripts miscellanea ssh tmux)
 
 usage() {
   echo "Usage: $(basename "$0") [OPTIONS] [packages...]"
@@ -70,7 +70,13 @@ for pkg in "${PACKAGES[@]}"; do
     check_drift .claude/settings.json claude
   fi
   echo "  stowing $pkg..."
-  stow "${STOW_FLAGS[@]}" "$pkg"
+  # Codex writes credentials and databases alongside its instructions on first use.
+  # Keep the directories real, even when deploying into an empty home.
+  if [[ "$pkg" == codex ]]; then
+    stow --no-folding "${STOW_FLAGS[@]}" "$pkg"
+  else
+    stow "${STOW_FLAGS[@]}" "$pkg"
+  fi
 done
 
 # Machine-specific packages

@@ -15,7 +15,7 @@ is the only editor of these issues. REF is `owner/repo#N`, `#N` or the issue URL
 2. **Filing a plan is not implementing it.** "Create the issue" means the issue. Code changes start only
    when the owner says so (or says to run it, e.g. in night-protocol).
 3. **Never regenerate a body to update it.** Status changes go through `$PI set` or `$PI sync`, which touch
-   only the table. Plan amendments: `$PI body REF > <scratch>/body.md`, change it with the Edit tool,
+   only the table. Plan amendments: `$PI body REF > <scratch>/body.md`, edit the fetched Markdown locally,
    `$PI edit REF <scratch>/body.md`. `edit` refuses removed rows, removed headings and done rows that
    are no longer done; `--force` only when the owner asked for that removal.
 4. **Every gate can fail.** A gate is commands plus a pass criterion with a number or an exact outcome

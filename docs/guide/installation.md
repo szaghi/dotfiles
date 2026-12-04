@@ -77,7 +77,7 @@ bash ~/dotfiles/dotify.sh --dry-run
 bash ~/dotfiles/dotify.sh
 ```
 
-This stows the common packages (`bash vim nvim git claude modules python scripts miscellanea ssh tmux`)
+This stows the common packages (`bash vim nvim git claude codex modules python scripts miscellanea ssh tmux`)
 and then the packages listed in `machines/$(hostname -s)`. A conflict (a real file already where a link
 must go) stops the run at that package: the packages before it are linked, the conflicting one is left
 untouched, the ones after it are not processed. Move the file away and run it again.

@@ -16,6 +16,7 @@ repository-only directories that Stow never sees.
 | `nvim/` | `~/.config/nvim/` | all | [Neovim](/packages/nvim) |
 | `git/` | `~/.gitconfig`, `~/.git-templates/` | all | [git](/packages/git) |
 | `claude/` | `~/.claude/` (instructions, settings, skills, commands, agents, hooks) | all | [Claude Code](/claude/) |
+| `codex/` | `~/.codex/` research guidance and profile, `~/.agents/skills/` research skills, `~/.bash/codex_code` | all | [Codex](/packages/codex) |
 | `modules/` | `~/.modules/` | all | [HPC modules](/packages/modules) |
 | `python/` | `~/.pythonrc`, `~/.pylintrc` | all | [Python and LaTeX](/packages/python-latex) |
 | `scripts/` | `~/.scripts/`, `~/.bin/`, `~/.config/systemd/user/` | all | [scripts](/packages/scripts) |
