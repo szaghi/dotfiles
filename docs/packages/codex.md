@@ -24,12 +24,15 @@ The individual links in `codex/.agents/skills/` expose the HPC standards, numeri
 The research profile enables a local Python status-line provider for the Codex TUI (tested with CLI 0.174.0). Start a new terminal session after deploying. A logged-in research session can show:
 
 ```text
-scientist@example.org  gpt-6.2-astra  ~/fortran/solver  main+!?↑2  ctx 18%  in 25,000  out 900  Σ 25,900
+scientist@example.org  gpt-6.2-astra  ~/fortran/solver  main+!?↑2
+ctx [█░░░░░░░] 18%  ctx left [███████░] 410,000 tok  5h left [██████░░] 75%
+in 125,000  out 900  Σ 125,900
 ```
 
 - Email comes from the current Codex home's file-based ChatGPT login. Local models and API-key sessions omit it.
 - The directory and model follow the displayed thread. Git shows the branch or detached commit, with `+` staged, `!` modified, `?` untracked, `$` stashed and `↑`/`↓` ahead/behind the upstream. Outside a repository the Git field is hidden.
-- `ctx` is the current percentage of the context window used. `in` and `out` are cumulative thread counters. `Σ` adds them once, including cached input already counted in `in`. Usage appears when the provider supplies it.
+- The `ctx` battery fills as the context window is used. `ctx left` shows the remaining space in tokens when the client supplies the window size and token count. The `5h left` battery shows the rolling five-hour Codex account allowance as a percentage when available.
+- `in` and `out` are cumulative thread counters. `Σ` adds them once, including cached input already counted in `in`.
 
 The shared settings live in `codex/.codex/research.config.toml`, and the stdio provider lives in `codex/.codex/statusline.py`. All three research launchers use the profile. For plain `codex` on another machine, launch `codex --profile research` for the same footer. To change the selected footer in the running TUI, open `/statusline`.
 

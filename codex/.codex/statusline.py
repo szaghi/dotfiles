@@ -100,6 +100,25 @@ def git_summary(cwd: str, interval: int) -> str:
     return branch + marks + tracking
 
 
+def battery(percent: float) -> str:
+    """Render a fixed-width battery with eight cells."""
+    cells = 8
+    filled = int(min(100, max(0, percent)) * cells / 100 + 0.5)
+    return "[" + "█" * filled + "░" * (cells - filled) + "]"
+
+
+def five_hour_remaining(account: dict[str, Any]) -> float | None:
+    """Read the remaining percentage of the main Codex five-hour allowance."""
+    for snapshot in account.get("rate_limits", []):
+        if snapshot.get("limit_id") != "codex":
+            continue
+        for key in ("primary_limit", "secondary_limit"):
+            window = snapshot.get(key)
+            if window and window.get("window_minutes") == 300:
+                return min(100, max(0, 100 - window["used_percent"]))
+    return None
+
+
 def render(state: dict[str, Any]) -> dict[str, Any] | None:
     thread = state.get("thread")
     if not thread:
@@ -131,8 +150,21 @@ def render(state: dict[str, Any]) -> dict[str, Any] | None:
             "status-path",
         )
         add(git_summary(cwd, int(time.monotonic() // 3)), "status-branch")
-    if (percent := context.get("used_percentage")) is not None:
-        add(f"ctx {percent:g}%", "status-usage")
+    window = context.get("context_window_size")
+    used = context.get("used_tokens")
+    percent = context.get("used_percentage")
+    remaining_field = ""
+    if window is not None and window > 0 and used is not None:
+        remaining = max(0, window - used)
+        remaining_percent = 100 * remaining / window
+        remaining_field = f"ctx left {battery(remaining_percent)} {remaining:,} tok"
+        if percent is None:
+            percent = 100 - remaining_percent
+    if percent is not None:
+        add(f"ctx {battery(percent)} {percent:g}%", "status-usage")
+    add(remaining_field, "status-usage")
+    if (quota := five_hour_remaining(state.get("account", {}))) is not None:
+        add(f"5h left {battery(quota)} {quota:g}%", "status-limit")
     if (total := usage.get("total")) is not None:
         incoming, outgoing = total["total_input_tokens"], total["output_tokens"]
         add(f"in {incoming:,}", "status-usage")
