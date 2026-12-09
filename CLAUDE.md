@@ -51,6 +51,8 @@ Each directory is a stow package — internal paths mirror `$HOME`:
 
 - **`bash/`** — Shell config: `.bashrc`, `.bash_profile`, `.inputrc`, `.bash/{aliases,exports,functions,paths,optprogs,claude_code,compilers,prompt}`. The `bd` back-directory completion is vendored at `.bash/completions/bd`.
 - **`claude/`** — Claude Code config in `.claude/`: `CLAUDE.md` (global instructions), `settings.json`, `settings.local.json`, `statusline-command.sh`, `commands/`. Secrets (`.credentials.json`, `.env`) are gitignored.
+- **`codex/`** — Codex CLI research adapter (`--no-folding`): `.codex/{AGENTS.md,research.config.toml,statusline.py}`, `.agents/skills/*` links into `claude/.claude/skills/`, `skills/semantic-commit/`, and `.bash/codex_code` (`codex-research`, `codex-account`, `codex-local`).
+- **`antigravity/`** — Antigravity CLI (`agy`) adapter (`--no-folding`): `.gemini/config/{AGENTS.md,hooks.json,hooks/,agents/,skills/,skills.json}` sharing `claude/.claude/` instructions, hooks, subagents, skills, and `llm-wiki`; `.gemini/antigravity-cli/{research.settings.json,statusline.py}`; `skills/capture-findings/`; and `.bash/antigravity_code` (`agy-research`, `agy-sync-settings`). Full reference: `docs/packages/antigravity.md`.
 - **`vim/`** — Vim config: `.vimrc` + `.vim/` directory (per-filetype rc files, colors, ftdetect, plugconf). Plugins managed via vim-plug in `.vim/plugged/` (gitignored).
 - **`nvim/`** — Neovim config in `.config/nvim/` (lazy.nvim, Lua), a port of the vim setup that runs **alongside** vim; see "Neovim" below.
 - **`git/`** — `.gitconfig`, `.git-templates/` (commit message template + hooks).

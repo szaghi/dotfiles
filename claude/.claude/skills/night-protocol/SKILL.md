@@ -18,12 +18,14 @@ The owner is unavailable. Keep working through the plan; the owner keeps commit 
 3. **Never stop, and never idle.** Before ending any turn, two wake sources must be pending:
    - an **event** source that fires on the *first* result you can act on: one watcher per job or batch,
      never one that waits for the last of N runs while the finished ones sit unread;
-   - a **timed** fallback at most 60 min ahead (in Claude Code, CronCreate or ScheduleWakeup in /loop). On waking, check
+   - a **timed** fallback at most 60 min ahead (in Claude Code, CronCreate or ScheduleWakeup in /loop; in Antigravity, the `schedule` tool). On waking, check
      every job and agent, act on whatever finished, then re-arm both.
    "I'll wait for the job" with nothing armed is a stop; so is a summary that asks a question.
    In-session watchers die with the session (a WSL reboot cost 14 h on 2026-10-31): run long jobs where
    they survive it (cluster queue, `nohup` with output on disk), and keep `LOG.md` current, since that is
    what a resumed session restarts from.
+   In Antigravity, background `run_command` tasks (`WaitMsBeforeAsync` / `NotificationTimeoutSeconds`) wake
+   the session reactively on completion while `schedule` provides the timed fallback.
    In Codex, while work is pending, keep the turn active. Poll outstanding jobs with bounded waits
    (up to 60 seconds between checks), inspect each finished result and continue independent steps.
    A live poll loop covers first results and periodic checks while the session runs. If the current

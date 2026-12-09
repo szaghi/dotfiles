@@ -1,0 +1,50 @@
+# Sourced after claude_code and codex_code in interactive Bash shells.
+agy-research() {
+    local profile="$HOME/.gemini/antigravity-cli/research.settings.json"
+    local has_effort=0 has_settings=0 arg
+    for arg in "$@"; do
+        case "$arg" in
+            --effort|--effort=*)     has_effort=1 ;;
+            --settings|--settings=*) has_settings=1 ;;
+            *) ;;
+        esac
+    done
+    local -a options=()
+    if (( ! has_effort )); then
+        options+=(--effort "${AGY_EFFORT:-high}")
+    fi
+    if (( ! has_settings )) && [[ -f "$profile" ]]; then
+        options+=(--settings "$profile")
+    fi
+    agy "${options[@]}" "$@"
+}
+
+agy-sync-settings() {
+    local profile="$HOME/.gemini/antigravity-cli/research.settings.json"
+    local live="$HOME/.gemini/antigravity-cli/settings.json"
+    if [[ ! -f "$profile" ]]; then
+        printf 'Missing %s. Deploy the antigravity package first.\n' "$profile" >&2
+        return 1
+    fi
+    python3 -I - "$profile" "$live" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+profile_path = Path(sys.argv[1])
+live_path = Path(sys.argv[2])
+profile = json.loads(profile_path.read_text(encoding="utf-8"))
+live = {}
+if live_path.is_file():
+    live = json.loads(live_path.read_text(encoding="utf-8"))
+
+for key in ("$schema", "colorScheme", "statusLine"):
+    if key in profile:
+        live[key] = profile[key]
+
+live_path.parent.mkdir(parents=True, exist_ok=True)
+tmp = live_path.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(live, indent=2) + "\n", encoding="utf-8")
+tmp.replace(live_path)
+PY
+}

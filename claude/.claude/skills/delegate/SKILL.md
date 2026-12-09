@@ -59,8 +59,8 @@ the model that did the work, to the owner. Use `--model` only to pin one model o
 | `--tools LIST` | Restrict pi's tools, e.g. `read,edit` for a no-shell task |
 | `--keep` | Keep the clone (`workdir` in the result) to inspect a failure; a plain directory, `rm -rf` it after |
 
-Run short tasks in the foreground. For a long run, use a background Bash task in Claude Code
-or a yielded shell command in Codex. Retain the job or session ID and collect its final JSON and exit status.
+Run short tasks in the foreground. For a long run, use a background Bash task in Claude Code,
+a background `run_command` task in Antigravity, or a yielded shell command in Codex. Retain the job or session ID and collect its final JSON and exit status.
 The local model runs one task at a time (one GPU set), so do not fan out local runs in parallel.
 
 ## Read the result

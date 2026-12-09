@@ -4,7 +4,7 @@ description: "Authoritative knowledge base from the ISO/IEC 14882 C++23 standard
 allowed-tools:
   - Read
   - Grep
-argument-hint: [topic, clause (e.g. ch07), feature name, or [stable.tag]]
+argument-hint: "[topic, clause (e.g. ch07), feature name, or [stable.tag]]"
 ---
 
 # ISO/IEC 14882 — C++23

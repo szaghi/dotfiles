@@ -9,10 +9,11 @@ Read the [shared semantic-commit command](workflow.md) for staging rules, type
 selection, message format, issue footers and changelog output. The user's text
 following the skill name supplies the extra instructions.
 
-Claude expands the command's Git Context block at invocation. In Codex, collect
-that context with read-only Git commands from the repository root. Check the
-open-night marker and inspect the staged diff before any staging. For an open,
-uncommitted night, follow night-protocol's morning handoff before daytime git.
+Claude expands the command's Git Context block at invocation. In Codex or
+Antigravity, collect that context with read-only Git commands from the
+repository root. Check the open-night marker and inspect the staged diff before
+any staging. For an open, uncommitted night, follow night-protocol's morning
+handoff before daytime git.
 
 Use the existing staged selection exactly, including partial-file staging. With
 an empty index, stage only unambiguous in-scope paths as the shared command

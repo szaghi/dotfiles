@@ -27,6 +27,7 @@ const docs = [
       { text: 'vim',                  link: '/packages/vim' },
       { text: 'Neovim',               link: '/packages/nvim' },
       { text: 'Codex',                link: '/packages/codex' },
+      { text: 'Antigravity CLI',      link: '/packages/antigravity' },
       { text: 'git',                  link: '/packages/git' },
       { text: 'tmux',                 link: '/packages/tmux' },
       { text: 'ssh',                  link: '/packages/ssh' },

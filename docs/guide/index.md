@@ -28,7 +28,7 @@ file to the same place under your home ([how](/guide/dotify)). The few that are 
 | HPC | [HPC modules](/packages/modules) | Lmod modulefiles for NVIDIA HPC SDK, GCC, Open MPI, Intel, AMD |
 | Tools | [scripts](/packages/scripts) | image, PDF and video helpers, backups, `git-health`, `claude-remote`, `night`, `plan-issue`, `delegate` |
 | Desktops | [quark](/packages/desktop-quark), [astrobit](/packages/desktop-astrobit) | sway + Noctalia on the laptop, niri + Sunshine on the telescope controller |
-| Claude Code | [Claude Code](/claude/), [pi](/claude/delegate) | global instructions, skills, slash commands, hooks, account and local-LLM wrappers; the pi executor's providers (adam) |
+| Claude Code & AI | [Claude Code](/claude/), [Codex](/packages/codex), [Antigravity CLI](/packages/antigravity), [pi](/claude/delegate) | shared global instructions, HPC skills and `llm-wiki`, slash commands, hooks, account and local-LLM wrappers; the pi executor's providers (adam) |
 
 ## The three machines
 

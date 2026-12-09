@@ -55,7 +55,7 @@ bash ~/dotfiles/dotify.sh [OPTIONS] [packages...]
 Without package names it stows the common packages:
 
 ```text
-bash vim nvim git claude codex modules python scripts miscellanea ssh tmux
+bash vim nvim git claude codex antigravity modules python scripts miscellanea ssh tmux
 ```
 
 With names, only those, in that order. **In both cases** it then reads `machines/$(hostname -s)` and

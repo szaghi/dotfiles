@@ -1,0 +1,11 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/settings.json",
+  "colorScheme": "solarized dark",
+  "statusLine": {
+    "type": "command",
+    "command": "python3 -I \"$HOME/.gemini/antigravity-cli/statusline.py\"",
+    "enabled": true,
+    "padding": 0,
+    "stack_with_default": false
+  }
+}
