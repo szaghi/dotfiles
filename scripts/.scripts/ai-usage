@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2059  # printf formats built from our own $ROW / colour vars
+# ai-usage — subscription usage of every AI coding account on this host.
+#
+#   claude  ~/.claude (= "personal") and every ~/.claude-<name> with credentials
+#   codex   ~/.codex (= "default") and every ~/.codex-accounts/<seat>
+#   agy     ~/.gemini/antigravity-cli (Antigravity CLI: per-provider pools, no 7d
+#           window; its row's 5h cell is the busiest pool)
+#
+# For each it asks the endpoint the tool's own usage screen uses and prints
+# used % and time to reset of the 5-hour and 7-day windows.
+#
+# Usage:
+#   ai-usage                    everything
+#   ai-usage claude soma        only rows whose tool or account matches an argument
+#
+# Environment:
+#   AI_USAGE_SKIP   accounts never shown, as tool:name (default "claude:iac")
+#
+# Read-only by design: it never refreshes an OAuth token. Claude Code and Codex
+# rotate the refresh token on every refresh and arbitrate races between their
+# own sessions; a second refresher could kill a live session's login. An
+# account whose access token has expired is reported as such: one session of
+# that tool renews it.
+set -uo pipefail
+
+AI_USAGE_SKIP=${AI_USAGE_SKIP-claude:iac}
+
+if [[ -t 1 ]]; then
+   B=$'\e[1m' D=$'\e[2m' R=$'\e[0m' G=$'\e[32m' Y=$'\e[33m' E=$'\e[31m'
+else
+   B='' D='' R='' G='' Y='' E=''
+fi
+US=$'\x1f' # field separator: with a whitespace IFS, read collapses empty fields
+NOW=$(date +%s)
+
+# ---------------------------------------------------------------- output
+
+ROW="%-6s %-9s %-12s │ %s%5s${R} %-7s ${D}%-9s${R} │ %s%5s${R} %-7s ${D}%-9s${R} │ %s\n"
+
+paint() { # pct → colour, by the thresholds Claude's own meter uses (75 / 90)
+   [[ $1 =~ ^[0-9]+$ ]] || return 0
+   if (($1 >= 90)); then printf '%s' "$E"; elif (($1 >= 75)); then printf '%s' "$Y"; else printf '%s' "$G"; fi
+}
+
+eta() { # epoch → "4h 05m" / "2d 3h"
+   [[ $1 =~ ^[0-9]+$ ]] || { printf -- '-'; return; }
+   local d=$(($1 - NOW))
+   if ((d <= 0)); then printf 'now'
+   elif ((d >= 86400)); then printf '%dd %dh' $((d / 86400)) $((d % 86400 / 3600))
+   else printf '%dh %02dm' $((d / 3600)) $((d % 3600 / 60)); fi
+}
+
+clock() { [[ $1 =~ ^[0-9]+$ ]] && date -d "@$1" '+%a %H:%M' || printf -- '-'; }
+
+# row TOOL ACCOUNT PLAN USED5 RESET5 USED7 RESET7 NOTES   (resets as epochs)
+row() {
+   # "38%" is one field: printing the number and the % separately left empty cells one column short
+   local u5=$4 u7=$6 p5='' p7=''
+   [[ -n $u5 ]] && p5="$u5%"
+   [[ -n $u7 ]] && p7="$u7%"
+   printf "$ROW" "$1" "$2" "$3" \
+      "$(paint "$u5")" "$p5" "$( [[ -n $u5 ]] && eta "$5")" "$( [[ -n $u5 ]] && clock "$5")" \
+      "$(paint "$u7")" "$p7" "$( [[ -n $u7 ]] && eta "$7")" "$( [[ -n $u7 ]] && clock "$7")" \
+      "$8"
+}
+note() { row "$1" "$2" "$3" '' '' '' '' "$4"; } # TOOL ACCOUNT PLAN TEXT
+
+skipped() { [[ " $AI_USAGE_SKIP " == *" $1:$2 "* ]]; }
+
+wanted() { # TOOL ACCOUNT — no filter args means everything
+   ((${#FILTER[@]})) || return 0
+   local f
+   for f in "${FILTER[@]}"; do [[ $f == "$1" || $f == "$2" ]] && return 0; done
+   return 1
+}
+
+expired() { note "$1" "$2" "$3" "${Y}token expired $(date -d "@$4" '+%F %H:%M')${R}: $5"; }
+
+# GET URL with headers read from stdin, never argv (argv is world-readable in
+# /proc). Sets BODY and CODE.
+get() {
+   local out
+   out=$(curl -sS -m 10 "$1" -H @- -w '\n%{http_code}' 2>&1)
+   CODE=${out##*$'\n'} BODY=${out%$'\n'*}
+}
+
+http_fail() { # TOOL ACCOUNT PLAN
+   local msg
+   msg=$(jq -r '.error.message // .error // .detail // empty | tostring' <<<"$BODY" 2>/dev/null)
+   note "$1" "$2" "$3" "${E}HTTP $CODE${R} ${msg:-${BODY:0:60}}"
+}
+
+# ---------------------------------------------------------------- claude
+
+claude_dirs() { # label<US>dir
+   [[ -f $HOME/.claude/.credentials.json ]] && printf "personal$US%s\n" "$HOME/.claude"
+   local d
+   for d in "$HOME"/.claude-*/; do
+      d=${d%/}
+      [[ -L $d ]] && continue # pre-rename aliases (~/.claude-cnr → ~/.claude-cfd-cnr)
+      [[ -f $d/.credentials.json ]] && printf "%s$US%s\n" "${d##*/.claude-}" "$d"
+   done
+}
+
+# usage JSON → used5 reset5 used7 reset7 notes
+read -r -d '' JQ_CLAUDE <<'EOF'
+def secs: sub("\\.[0-9]+"; "") | sub("(\\+00:00|Z)$"; "Z") | fromdateiso8601;
+def win: if . == null then ["", ""] else [(.utilization // 0 | round), (.resets_at // "" | if . == "" then "" else secs end)] end;
+def scoped: [(.limits // [])[] | select(.kind == "weekly_scoped" and (.percent // 0) > 0)
+   | "\(.scope.model.display_name // "scoped") 7d \(.percent)%"] | join(", ");
+(.five_hour | win) + (.seven_day | win) + [scoped] | map(tostring) | join("\u001f")
+EOF
+
+claude_rows() {
+   local label dir tok exp plan tier u5 r5 u7 r7 extra session
+   while IFS=$US read -r label dir; do
+      skipped claude "$label" || ! wanted claude "$label" && continue
+      [[ $label == personal ]] && session=claude || session="claude-$label"
+      # stderr dropped: a jq error message quotes the offending value, i.e. the token
+      IFS=$US read -r tok exp plan tier < <(jq -r '.claudeAiOauth
+         | [(.accessToken // ""), ((.expiresAt // 0) / 1000 | floor), (.subscriptionType // "?"),
+            (.rateLimitTier // "" | (capture("max_(?<x>[0-9]+x)").x // ""))] | map(tostring) | join("\u001f")' \
+         "$dir/.credentials.json" 2>/dev/null)
+      [[ -n $tier ]] && plan="$plan $tier"
+      if [[ -z $tok ]]; then note claude "$label" "$plan" "${E}not logged in${R}: $session login"; continue; fi
+      if ((exp < NOW)); then expired claude "$label" "$plan" "$exp" "open a $session session to renew"; continue; fi
+      get https://api.anthropic.com/api/oauth/usage <<<"Authorization: Bearer $tok
+anthropic-beta: oauth-2025-04-20"
+      if [[ $CODE == 200 ]] && IFS=$US read -r u5 r5 u7 r7 extra < <(jq -r "$JQ_CLAUDE" <<<"$BODY" 2>/dev/null); then
+         row claude "$label" "$plan" "$u5" "$r5" "$u7" "$r7" "$extra"
+      else
+         http_fail claude "$label" "$plan"
+      fi
+   done < <(claude_dirs)
+}
+
+# ---------------------------------------------------------------- codex
+
+codex_dirs() {
+   [[ -f $HOME/.codex/auth.json ]] && printf "default$US%s\n" "$HOME/.codex"
+   local d
+   for d in "$HOME"/.codex-accounts/*/; do
+      d=${d%/}
+      [[ -f $d/auth.json ]] && printf "%s$US%s\n" "${d##*/}" "$d"
+   done
+}
+
+# usage JSON → plan used5 reset5 used7 reset7 notes; windows matched by length, not by primary/secondary
+read -r -d '' JQ_CODEX <<'EOF'
+def wins: [.rate_limit // {} | .primary_window, .secondary_window | select(. != null)];
+def pick($s): (wins | map(select(.limit_window_seconds == $s)) | first) as $w
+   | if $w == null then ["", ""] else [($w.used_percent | round), $w.reset_at] end;
+def extra: [(.additional_rate_limits // [])[]? | . as $l | (.rate_limit // {} | .primary_window, .secondary_window | select(. != null and .used_percent > 0)
+   | "\($l.limit_name // $l.metered_feature // "extra") \(.used_percent | round)%")] | join(", ");
+[.plan_type // "?"] + pick(18000) + pick(604800)
+   + [[extra, (if .rate_limit.limit_reached then "LIMIT REACHED" else empty end)] | map(select(. != "")) | join(", ")]
+   | map(tostring) | join("\u001f")
+EOF
+
+codex_rows() {
+   local label dir mode tok acct exp plan u5 r5 u7 r7 extra
+   while IFS=$US read -r label dir; do
+      skipped codex "$label" || ! wanted codex "$label" && continue
+      IFS=$US read -r mode tok acct exp < <(jq -r '[(.auth_mode // ""), (.tokens.access_token // ""), (.tokens.account_id // ""),
+         (.tokens.access_token // "" | split(".")[1] // "" | gsub("-"; "+") | gsub("_"; "/")
+            | (. + ("=" * ((4 - length % 4) % 4))) | try (@base64d | fromjson | .exp) catch 0)]
+         | map(tostring) | join("\u001f")' "$dir/auth.json" 2>/dev/null)
+      if [[ $mode == apikey || -z $tok ]]; then
+         note codex "$label" "-" "${D}API-key login: no subscription windows${R}"; continue
+      fi
+      if ((exp < NOW)); then expired codex "$label" "-" "$exp" "open a codex session to renew"; continue; fi
+      get https://chatgpt.com/backend-api/wham/usage <<<"Authorization: Bearer $tok
+ChatGPT-Account-Id: $acct
+User-Agent: codex-cli"
+      if [[ $CODE == 200 ]] && IFS=$US read -r plan u5 r5 u7 r7 extra < <(jq -r "$JQ_CODEX" <<<"$BODY" 2>/dev/null); then
+         row codex "$label" "${plan//_/-}" "$u5" "$r5" "$u7" "$r7" "$extra"
+      else
+         http_fail codex "$label" "-"
+      fi
+   done < <(codex_dirs)
+}
+
+# ---------------------------------------------------------------- agy
+
+# fetchAvailableModels JSON → used reset notes (busiest pool first in notes)
+read -r -d '' JQ_AGY <<'EOF2'
+def secs: sub("\\.[0-9]+"; "") | fromdateiso8601;
+[.models[] | select(.quotaInfo.resetTime)
+   | {pool: (.modelProvider // "" | sub("MODEL_PROVIDER_"; "") | ascii_downcase
+             | if . == "google" then "gemini" elif . == "anthropic" then "claude" else . end),
+      used: ((1 - (.quotaInfo.remainingFraction // 0)) * 100 | round), reset: (.quotaInfo.resetTime | secs)}]
+| group_by(.pool) | map({pool: .[0].pool, used: (map(.used) | max), reset: (map(.reset) | max)})
+| sort_by(-.used) as $p
+| if ($p | length) == 0 then "" else
+   [$p[0].used, $p[0].reset, ($p | map("\(.pool) \(.used)%") | join(", "))] | map(tostring) | join("\u001f") end
+EOF2
+
+agy_rows() {
+   local f="$HOME/.gemini/antigravity-cli/antigravity-oauth-token" tok exp
+   [[ -f $f ]] || return 0
+   skipped agy default || ! wanted agy default && return 0
+   IFS=$US read -r tok exp < <(jq -r '[(.token.access_token // ""), (.token.expiry // "")] | join("\u001f")' "$f" 2>/dev/null)
+   exp=$(date -d "$exp" +%s 2>/dev/null || echo 0) # RFC 3339 with offset: jq's mktime would drop the offset
+   if [[ -z $tok ]]; then note agy default "-" "${E}not logged in${R}: agy login"; return; fi
+   if ((exp < NOW)); then expired agy default "-" "$exp" "open agy to renew (1 h tokens)"; return; fi
+   # Quota is reported per model, but models share one pool per provider (Gemini, Claude).
+   # Window is 5 h (observed 2026-12-13): a used pool resets 5 h after its first request,
+   # an unused one always reports now + 5 h. The row's 5h cell shows the busiest pool.
+   local out u r extra
+   out=$(curl -sS -m 10 -X POST https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels \
+      -d '{}' -H @- -w '\n%{http_code}' 2>&1 <<<"Authorization: Bearer $tok
+Content-Type: application/json
+User-Agent: antigravity")  # without it: 403 "The caller does not have permission"
+   CODE=${out##*$'\n'} BODY=${out%$'\n'*}
+   if [[ $CODE == 200 ]] && IFS=$US read -r u r extra < <(jq -r "$JQ_AGY" <<<"$BODY" 2>/dev/null) && [[ -n $u ]]; then
+      row agy default "-" "$u" "$r" "" "" "$extra"
+   else
+      http_fail agy default "-"
+   fi
+}
+
+# ---------------------------------------------------------------- main
+
+FILTER=("$@")
+printf "${B}%-6s %-9s %-12s │ %5s %-7s %-9s │ %5s %-7s %-9s │ %s${R}\n" \
+   TOOL ACCOUNT PLAN 5h RESET AT 7d RESET AT NOTES
+claude_rows
+codex_rows
+agy_rows
