@@ -49,6 +49,7 @@ scripts/.config/systemd/user/sunshine.service
 # `templates-apply`. Tracking them would put churn in git and, worse, a stow
 # symlink would make Noctalia write its output straight into the repo.
 desktop/.config/sway/noctalia
+desktop/.config/umbriel/noctalia.toml
 desktop/.config/foot/themes/
 desktop/.config/alacritty/themes/
 desktop/.config/gtk-3.0/noctalia.css

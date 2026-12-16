@@ -6,7 +6,9 @@ title: quark desktop
 
 The `desktop/` package is the Wayland desktop of quark, a Chuwi Minibook X N150 running CachyOS: **sway** as
 compositor, **Noctalia** as desktop shell (bar, launcher, notifications, OSDs, lock screen), **foot** as terminal,
-Qt and GTK themed from one palette. It is machine-specific: `machines/quark` lists it, so adam and astrobit never
+Qt and GTK themed from one palette. A second session, **umbriel** (Noctalia's own compositor, scrolling layout)
+with **Luciole** as file manager, is being phased in to replace sway; sway stays installed as the fallback session
+in ly. It is machine-specific: `machines/quark` lists it, so adam and astrobit never
 stow it. The package tracks only authored files. Noctalia generates the rest, and that split shapes the whole
 layout.
 
@@ -24,6 +26,7 @@ Then enable the Noctalia templates in the GUI (see [Templates](#templates-are-gu
 | Source | Deployed to | Sets |
 |---|---|---|
 | `desktop/.config/sway/config` | `~/.config/sway/config` | Compositor: key bindings, output scale, inputs, Noctalia startup |
+| `desktop/.config/umbriel/config.toml` | `~/.config/umbriel/config.toml` | umbriel: scrolling layout, sway-ported key bindings, inputs, Noctalia autostart |
 | `desktop/.config/foot/foot.ini` | `~/.config/foot/foot.ini` | Terminal font; colours included from the generated theme |
 | `desktop/.config/qt6ct/qt6ct.conf` | `~/.config/qt6ct/qt6ct.conf` | Qt6: Fusion style, custom palette from Noctalia |
 | `desktop/.config/chrome-flags.conf` | `~/.config/chrome-flags.conf` | Chrome: native Wayland, GTK4 |
@@ -32,6 +35,25 @@ Then enable the Noctalia templates in the GUI (see [Templates](#templates-are-gu
 
 No Noctalia `settings.toml` is tracked. The helper scripts `noctalia-retheme` and `noctalia-qt-dim-disabled` live in
 the [scripts](/packages/scripts) package (`scripts/.scripts/`, deployed to `~/.scripts/`).
+
+## umbriel (scrolling)
+
+Install: `sudo pacman -Syu && sudo pacman -S umbriel xdg-desktop-portal-umbriel luciole`, then
+`quark-desktop-install` (makes Luciole the `inode/directory` default and the `org.freedesktop.FileManager1`
+provider), then pick **Umbriel** in ly (the session runs `start-umbriel`). Check edits with
+`umbriel config validate`; most keys reload on save, `[general] autostart` needs a restart.
+
+- **Layout:** one horizontal strip of columns per workspace. New columns open at half the width; `Mod+R` cycles
+  1/3, 1/2, 2/3, full. Windows stack inside a column with `Mod+Comma`/`Mod+Period` (consume or expel); `Mod+W`
+  turns one column into a tab group. There are no splits and no resize mode.
+- **Keys** keep the sway habits: `Mod+Return` foot, `Mod+D` launcher, `Mod+Shift+Q` close, `Mod+hjkl` focus
+  (left/right = columns, up/down = rows), `Mod+Shift+hjkl` move, `Mod+Ctrl+hjkl` resize, `Mod+1..0` workspaces,
+  `Mod+Shift+1..0` sends without following, `Mod+Shift+Space` float, `Mod+Minus` scratchpad, `Mod+Shift+C` reload,
+  `Mod+Shift+E` quit. `Mod+O` overview, `Mod+Shift+/` the cheatsheet. Defining `[keybinds]` replaces umbriel's
+  built-in set, so every bind lives in the file.
+- **Colours:** Noctalia's Umbriel template writes `~/.config/umbriel/noctalia.toml` (gitignored). `config.toml`
+  includes it as `"noctalia.toml"`, the spelling Noctalia itself uses, so Noctalia never rewrites the tracked file.
+  `~/.config/umbriel/` must be a real directory (create it before the first stow) or stow folds it into the repo.
 
 ## sway
 
@@ -138,7 +160,7 @@ The enabled-template set has no supported `settings.toml` representation: a hand
 rejected by `noctalia config validate`. Enable it once, by hand, in Noctalia's settings, Templates:
 
 ```
-gtk3, gtk4, qt, foot, alacritty, btop, sway
+gtk3, gtk4, qt, foot, alacritty, btop, sway, umbriel, luciole
 ```
 
 `quark-desktop-install` prints this reminder; it cannot provision the set.
@@ -232,4 +254,6 @@ It is idempotent and exits 1 if a step failed.
   through Pywalfox's extension and native host, and Chrome's tab strip, toolbar and omnibox accept only a Web Store
   theme or Chrome's own settings. Chrome will not be Solarized. Revert the flags with
   `rm ~/.config/chrome-flags.conf` and a Chrome restart.
+- umbriel and Luciole are young: their docs warn that configuration and behaviour change between releases. After
+  an upgrade, run `umbriel config validate` before logging in.
 - The patch rationale and measurements live in `desktop/.config/noctalia/patches/README.md`.

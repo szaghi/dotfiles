@@ -126,6 +126,34 @@ if [ -n "${dev:-}" ]; then
     fi
 fi
 
+# --- 2b. Luciole as the default file manager --------------------------------
+# Installing luciole selects nothing: inode/directory keeps its old default and
+# org.freedesktop.FileManager1 (what "show in folder" calls) may activate another
+# provider. Per luciole's PACKAGING.md, a user copy of its FileManager1 service
+# under ~/.local/share/dbus-1/services takes precedence over system ones.
+# The file picker needs nothing: xdg-desktop-portal-umbriel prefers luciole.
+LUCIOLE_DESKTOP=dev.noctalia.luciole.desktop
+LUCIOLE_FM1=/usr/share/dbus-1/services/dev.noctalia.luciole.FileManager1.service
+FM1_DST="$HOME/.local/share/dbus-1/services/org.freedesktop.FileManager1.service"
+if [ -f "/usr/share/applications/$LUCIOLE_DESKTOP" ]; then
+    if [ "$(xdg-mime query default inode/directory)" = "$LUCIOLE_DESKTOP" ]; then
+        say "luciole: already the inode/directory default"
+    else
+        xdg-mime default "$LUCIOLE_DESKTOP" inode/directory &&
+            say "luciole: set as inode/directory default"
+    fi
+    if [ ! -f "$LUCIOLE_FM1" ]; then
+        warn "luciole: $LUCIOLE_FM1 not found; FileManager1 left as is"
+    elif cmp -s "$LUCIOLE_FM1" "$FM1_DST" 2>/dev/null; then
+        say "luciole: FileManager1 service already current"
+    else
+        install -Dm644 "$LUCIOLE_FM1" "$FM1_DST" &&
+            say "luciole: FileManager1 service installed (effective next login)"
+    fi
+else
+    say "luciole: not installed; skipping file-manager defaults"
+fi
+
 # --- 3. GUI-managed state ---------------------------------------------------
 # Noctalia stores its enabled-template set in a GUI-managed store with no
 # documented settings.toml representation (a hand-written [templates] section is
@@ -133,7 +161,7 @@ fi
 if command -v noctalia >/dev/null 2>&1; then
     say ""
     say "Noctalia templates are GUI-managed and must be enabled by hand, once:"
-    say "  settings -> Templates: gtk3, gtk4, qt, foot, alacritty, btop, sway"
+    say "  settings -> Templates: gtk3, gtk4, qt, foot, alacritty, btop, sway, umbriel, luciole"
     say "Then run: noctalia-retheme"
 fi
 

@@ -10,7 +10,8 @@ Three machines:
 
 - **adam** — WSL2 workstation, no desktop session.
 - **quark** — Chuwi Minibook X N150 running **CachyOS** with a **sway + Noctalia**
-  Wayland desktop. Its desktop configuration lives in the `desktop` package
+  Wayland desktop, migrating to **umbriel** (Noctalia's scrolling compositor) +
+  **Luciole** file manager; sway stays as the fallback session. Its desktop configuration lives in the `desktop` package
   (machine-specific, see `machines/quark`).
 - **astrobit** — GMKtec NucBox G5 (Intel N97, 12 GB) running **CachyOS**, added
   2026-09-15 to replace a Windows 11 install. It controls the telescopes, so the
@@ -317,6 +318,7 @@ each `templates-apply` and is **gitignored**:
 
 ```
 ~/.config/sway/noctalia              ~/.config/gtk-3.0/noctalia.css
+~/.config/umbriel/noctalia.toml      ~/.config/luciole/colors.toml
 ~/.config/foot/themes/noctalia       ~/.config/gtk-4.0/noctalia.css
 ~/.config/alacritty/themes/*.toml    ~/.config/qt6ct/colors/noctalia.conf
 ~/.config/btop/themes/*.theme        ~/.config/starship.toml
@@ -334,7 +336,7 @@ sibling files Noctalia writes.**
 The enabled-template set has no supported `settings.toml` representation — a
 hand-written `[templates]` section is rejected by `noctalia config validate`. It
 must be enabled once, by hand, in Noctalia's settings → Templates:
-`gtk3, gtk4, qt, foot, alacritty, btop, sway`.
+`gtk3, gtk4, qt, foot, alacritty, btop, sway, umbriel, luciole`.
 
 ### Switching palettes: `noctalia-retheme`
 

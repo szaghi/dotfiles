@@ -53,6 +53,8 @@ settle() {
         "$HOME/.config/qt6ct/colors/noctalia.conf"
         "$HOME/.config/foot/themes/noctalia"
         "$HOME/.config/sway/noctalia"
+        "$HOME/.config/umbriel/noctalia.toml"
+        "$HOME/.config/luciole/colors.toml"
         "$HOME/.config/btop/themes/noctalia.theme"
         "$HOME/.config/gtk-3.0/noctalia.css"
     )
@@ -80,4 +82,5 @@ printf '\ndone. Restart to see changes:\n'
 printf '  foot / alacritty : open a new window\n'
 printf '  GTK / Qt apps    : restart the app\n'
 printf '  sway borders     : swaymsg reload\n'
+printf '  umbriel / luciole: reload on their own (file watch)\n'
 printf '  btop             : already signalled by its own hook\n'
