@@ -75,9 +75,8 @@ a file they would hide wrongly is re-included with a `!` rule, as the Fortran-st
 
 - Hook and status-line commands in `settings.json` use absolute paths under `/home/stefano` (except
   `no-ai-coauthor.py`, which uses `$HOME`). A host with another user name needs them edited.
-- `settings.json` registers a SessionStart hook, `herdr-agent-state.sh`, that is not in the repo: the herdr
-  installer writes it into `~/.claude/hooks/`, which is why that directory is real and its tracked hooks are
-  linked file by file. `~/.claude/commands/` is a real directory with per-file links too.
+- `~/.claude/hooks/` and `~/.claude/commands/` are real directories with per-file links, so untracked
+  scripts written there by installers stay out of the repo.
 - `~/.claude/RTK.md` and `~/.claude/hooks/rtk-rewrite.sh` are untracked leftovers of an RTK install: the account
   wrappers link `RTK.md` into every account, but no instruction loads it and no hook registers the script.
 - After a plugin install or a `/model` change, `ls -l ~/.claude/settings.json` tells whether the file is still a

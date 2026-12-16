@@ -13,7 +13,6 @@ not. The scripts are in `claude/.claude/hooks/`, registered under `hooks` in
 | Event | Matcher | Command | Effect |
 |---|---|---|---|
 | `SessionStart` | any | `load-context-by-cwd.sh` | Injects path-gated instruction files |
-| `SessionStart` | `startup\|resume\|clear\|compact\|fork` | `herdr-agent-state.sh session` (10 s timeout) | herdr session state; installed by herdr, not in the repo. Guarded with `[ -f ]`: a no-op on hosts without herdr (quark, astrobit) |
 | `UserPromptSubmit` | any | `context-memory-guard.sh` | Asks Claude to save memory before the context fills |
 | `PostToolUse` | any | `context-memory-guard.sh` | Same, during long autonomous turns |
 | `Stop` | any | `context-memory-guard.sh` | Same, at turn end |

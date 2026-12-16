@@ -21,16 +21,6 @@
             "command": "bash /home/stefano/.claude/hooks/load-context-by-cwd.sh"
           }
         ]
-      },
-      {
-        "matcher": "^(startup|resume|clear|compact|fork)$",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "f=/home/stefano/.claude/hooks/herdr-agent-state.sh; [ ! -f \"$f\" ] || bash \"$f\" session",
-            "timeout": 10
-          }
-        ]
       }
     ],
     "UserPromptSubmit": [

@@ -143,7 +143,7 @@ Restart Claude Code after `install` or `update` so plugin changes load.
   is in place. A real directory there is a drift signal — either it is a
   not-yet-migrated class-A skill or a stale copy that should be removed.
 - `~/.claude/settings.json` is meant to be a stow symlink, but Claude Code
-  (and installers such as herdr's) rewrite it by *replacing* the file, which
+  (and third-party installers) rewrite it by *replacing* the file, which
   leaves a plain file that silently diverges. `dotify.sh claude` detects
   this and stops with a diff; pull the live changes into the dotfile, then
   `rm` the plain file and re-stow. The dotfile is the source of truth —
