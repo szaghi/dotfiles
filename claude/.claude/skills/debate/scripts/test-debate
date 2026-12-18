@@ -123,6 +123,8 @@ if argv == ["--version"]:
     print(os.environ.get("FAKE_VERSION", "fake 1.0")); sys.exit(0)
 kind = "codex" if argv[:1] == ["exec"] else "claude" if argv[:1] == ["-p"] else "agy"
 mode = os.environ.get("FAKE_MODE", "ok")
+if os.environ.get("FAKE_MODE_FILE") and Path(os.environ["FAKE_MODE_FILE"]).exists():
+    mode = Path(os.environ["FAKE_MODE_FILE"]).read_text().strip()
 if kind == "agy":
     prompt = argv[argv.index("-p") + 1]
     session = argv[argv.index("--conversation") + 1] if "--conversation" in argv else None
@@ -196,6 +198,9 @@ def fake_env(root: Path) -> dict:
         "s1": 'kind = "agy"\nenv = {FAKE_NAME = "s1", FAKE_SLEEP = "2"}',
         "s2": 'kind = "codex"\nenv = {FAKE_NAME = "s2", FAKE_SLEEP = "2"}',
         "yolo": 'kind = "agy"\nargs = ["--dangerously-skip-permissions"]',
+        "yolo4": 'kind = "agy"\nargs = ["--settings", "{}"]',
+        "ay": f'kind = "agy"\nenv = {{FAKE_NAME = "ay", FAKE_MODE_FILE = "{root}/ay-mode"}}',
+        "as": 'kind = "agy"\nsettings = {model = "M"}\nenv = {FAKE_NAME = "as"}',
         "yolo2": 'kind = "codex"\nargs = ["--sandbox", "danger-full-access"]',
         "yolo3": 'kind = "claude"\nargs = ["--permission-mode", "bypassPermissions"]',
     }
@@ -490,13 +495,63 @@ def cases_rounds(root: Path) -> None:
         r.rc == 0 and el < 3.5,
         str(r),
     )
-    for n in ("yolo", "yolo2", "yolo3"):
+    for n in ("yolo", "yolo2", "yolo3", "yolo4"):
         open_debate(root, repo, n, f"a1,{n}", env)
         r = debate("round", n, cwd=repo, env=env)
         check(f"registry args lifting read-only ({n}) -> exit 2", r.rc == 2
               and "read-only" in r.j.get("error", ""), str(r))  # fmt: skip
     r = debate("round", "n", "--turn", str(turn), cwd=repo, env=env)
     check("--turn without a session debater -> exit 2", r.rc == 2, str(r))
+
+
+def cases_fixes(root: Path) -> None:
+    print("live-gate fixes: agy read allow, form feeds, retry")
+    env = fake_env(root)
+    repo = new_repo(root, "fixes")
+    open_debate(root, repo, "s", "a1,as", env)
+    debate("round", "s", cwd=repo, env=env)
+    argvs = {c["argv"][c["argv"].index("--settings") + 1]: c for c in fake_calls(root)
+             if "--settings" in c["argv"]}  # fmt: skip
+    sets = [json.loads(x) for x in argvs]
+    check("agy argv carries --settings allowing read_file(*), registry settings merged",
+          len(sets) == 2 and all("read_file(*)" in x["permissions"]["allow"] for x in sets)
+          and any(x.get("model") == "M" for x in sets), json.dumps(sets))  # fmt: skip
+    ff = root / "paged.txt"
+    # 10 page breaks: splitlines() would shift line 32 to 42, beyond the +-3 quote window
+    ff.write_text(
+        "p\n" + "\x0cpage\n" * 10 + "filler\n" * 20 + "the key sentence is here\n"
+    )
+    turn = root / "ff-turn.md"
+    turn.write_text('t\n```debate-json\n{"claims": [{"id": "C1", "text": "k", "tier": "T1", '
+                    '"evidence": [{"source": "S1", "lines": "L32", "quote": '
+                    '"the key sentence is here"}]}], "rulings": []}\n```\n')  # fmt: skip
+    r = debate("init", "ff", "--question", "Q", "--source", str(ff), "--debaters",
+               "claude,a1", cwd=repo, env=env)  # fmt: skip
+    r = debate("round", "ff", "--turn", str(turn), cwd=repo, env=env)
+    t = {x["by"]: x for x in r.j.get("turns", [])}
+    check("quote on the line after a form feed (page break) -> located at its grep -n line",
+          r.rc == 0 and t.get("claude", {}).get("problems") == [], str(r))  # fmt: skip
+    mode = root / "ay-mode"
+    mode.write_text("empty")
+    open_debate(root, repo, "rt", "a1,ay", env)
+    r = debate("round", "rt", cwd=repo, env=env)
+    check("round 1 with a failing debater -> exit 1", r.rc == 1, str(r))
+    mode.write_text("ok")
+    n0 = len(fake_calls(root))
+    r = debate("round", "rt", "--retry", "ay", cwd=repo, env=env)
+    calls = fake_calls(root)[n0:]
+    st = json.loads((repo / "debates/rt/state.json").read_text())
+    led = (repo / "debates/rt/ledger.md").read_text()
+    check("--retry ay -> one call, ok, round_done still 1, one turn per debater",
+          r.rc == 0 and len(calls) == 1 and st["round_done"] == 1
+          and sorted(t["by"] for t in st["turns"]) == ["a1", "ay"], str(r))  # fmt: skip
+    check("retried prompt is sealed: no round-1 text or claim of a1",
+          calls and "a1 argues" not in calls[0]["prompt"] and "a1.C1" not in calls[0]["prompt"],
+          calls[0]["prompt"][-600:] if calls else "")  # fmt: skip
+    check("ledger keeps the failed turn and adds the retry", "## Round 1: retry of ay" in led
+          and "failed: empty response" in led, led[-800:])  # fmt: skip
+    r = debate("round", "rt", "--retry", "a9", cwd=repo, env=env)
+    check("--retry of a non-debater -> exit 2", r.rc == 2, str(r))
 
 
 def cases_doctor(root: Path) -> None:
@@ -535,10 +590,11 @@ def main() -> int:
     os.environ["DEBATE_CACHE"] = str(root / "cache")
     try:
         cases_init(root)
-        for sub in ("r", "d"):
+        for sub in ("r", "d", "f"):
             (root / sub).mkdir()
         cases_rounds(root / "r")
         cases_doctor(root / "d")
+        cases_fixes(root / "f")
         if not offline:
             pass  # live cases are added with the adapters
     finally:

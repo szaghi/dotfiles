@@ -456,12 +456,12 @@ def turn_path(ddir: Path, k: int, name: str, ext: str) -> Path:
     return ddir / "rounds" / f"r{k}" / f"{name}.{ext}"
 
 
-def open_claims_for(state: dict, name: str) -> list[dict]:
+def open_claims_for(state: dict, name: str, k: int) -> list[dict]:
     ruled = {r["claim"] for r in state.get("rulings", []) if r["by"] == name}
     return [
         c
         for c in state.get("claims", {}).values()
-        if c["by"] != name and c["id"] not in ruled
+        if c["by"] != name and c["id"] not in ruled and c["round"] < k
     ]
 
 
@@ -496,7 +496,7 @@ def build_prompt(
                 continue
             body = turn_path(ddir, j, t["by"], "md").read_text(encoding="utf-8")
             out += [f"### {t['by']} (round {j})", "", body.strip(), ""]
-    claims = open_claims_for(state, name)
+    claims = open_claims_for(state, name, k)
     out += ["## Open claims you must rule on", ""]
     out += [f"- {c['id']} ({c['tier']}): {c['text']}" for c in claims] or ["- none yet"]
     return "\n".join(out) + "\n"
@@ -551,8 +551,10 @@ def check_evidence(repo: Path, state: dict, ev: object) -> str:
     if not m:
         return f"bad line range {ev.get('lines')!r}"
     a, b = int(m.group(1)), int(m.group(2) or m.group(1))
+    # "\n" only: pdftotext writes form feeds at page breaks, which splitlines() would also split on,
+    # shifting every line number after the first page away from what grep -n and editors show.
     lines = (
-        (repo / src["text"]).read_text(encoding="utf-8", errors="replace").splitlines()
+        (repo / src["text"]).read_text(encoding="utf-8", errors="replace").split("\n")
     )
     if not 1 <= a <= b <= len(lines):
         return f"{src['id']}:L{a}-L{b} outside 1..{len(lines)}"
@@ -649,7 +651,7 @@ def diff_snapshots(a: dict, b: dict) -> list[str]:
 # --- adapters ----------------------------------------------------------------------------------
 
 FORBIDDEN_ARGS = {
-    "agy": {"--dangerously-skip-permissions", "--mode", "-p", "--print", "--prompt"},
+    "agy": {"--dangerously-skip-permissions", "--mode", "-p", "--print", "--prompt", "--settings"},
     "codex": {"--sandbox", "-s", "--dangerously-bypass-approvals-and-sandbox", "--full-auto",
               "--yolo"},
     "claude": {"--dangerously-skip-permissions", "--permission-mode", "--allow-dangerously-skip-permissions"},
@@ -715,8 +717,14 @@ def adapter_agy(d: dict, args: list[str], prompt: str, session: str | None, cwd:
     if len(prompt.encode()) > MAX_ARGV_PROMPT:
         return {"text": "", "session": session, "secs": 0, "rc": 2,
                 "error": f"prompt of {len(prompt.encode())} bytes exceeds the argv limit"}  # fmt: skip
+    # Headless plan mode denies any read outside the workspace (a skill file, say) and the denial
+    # ends the turn: allow read_file everywhere. Writes and shell stay denied by plan mode.
+    settings = json.loads(json.dumps(d.get("settings", {})))
+    allow = settings.setdefault("permissions", {}).setdefault("allow", [])
+    if "read_file(*)" not in allow:
+        allow.append("read_file(*)")
     argv = [debater_bin("agy"), "--mode", "plan", "--output-format", "json",
-            "--print-timeout", f"{timeout}s", *args]  # fmt: skip
+            "--print-timeout", f"{timeout}s", "--settings", json.dumps(settings), *args]  # fmt: skip
     if session:
         argv += ["--conversation", session]
     argv += ["-p", prompt]  # the prompt must be the last argument
@@ -799,7 +807,8 @@ def fingerprint(name: str, d: dict) -> str:
     )
     ver = (r["out"] or r["err"]).strip().splitlines()[:1]
     blob = json.dumps({"v": ver, "kind": d["kind"], "args": d.get("args", []),
-                       "env": d.get("env", {}), "bin": debater_bin(d["kind"])}, sort_keys=True)  # fmt: skip
+                       "env": d.get("env", {}), "bin": debater_bin(d["kind"]),
+         "adapter": sha256(Path(__file__).resolve())}, sort_keys=True)  # fmt: skip
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
@@ -901,13 +910,15 @@ def cmd_round(a: argparse.Namespace) -> int:
     repo = repo_root(Path(a.repo or Path.cwd()))
     ddir = debate_dir(repo, a.slug)
     state = load_state(ddir)
+    kinds = {n: reg["debaters"][n]["kind"] for n in state["debaters"]}
+    session = next((n for n, kd in kinds.items() if kd == "session"), None)
+    if a.retry:
+        return retry_turn(a, reg, repo, ddir, state, session)
     k = state["round_done"] + 1
     if state["closed"] or k > state["rounds"]:
         raise UsageError(
             f"all {state['rounds']} rounds done: `debate extend --by N` first"
         )
-    kinds = {n: reg["debaters"][n]["kind"] for n in state["debaters"]}
-    session = next((n for n, kd in kinds.items() if kd == "session"), None)
     if session and not a.turn:
         raise UsageError(
             f"{session} (the live session) must submit its round-{k} turn: --turn FILE"
@@ -921,8 +932,6 @@ def cmd_round(a: argparse.Namespace) -> int:
             raise UsageError(
                 f"{n} has no passing admission probe for its version: debate doctor {n}"
             )
-    rdir = ddir / "rounds" / f"r{k}"
-    rdir.mkdir(parents=True, exist_ok=True)
     results: dict[str, dict] = {}
     if session:  # sealed before any external turn of round k exists
         body = Path(a.turn).read_text(encoding="utf-8")
@@ -931,6 +940,14 @@ def cmd_round(a: argparse.Namespace) -> int:
             "secs": 0,
             "model": reg["debaters"][session].get("model"),
         }
+    return run_round(reg, repo, ddir, state, k, externals, results, f"## Round {k}")
+
+
+def run_round(reg: dict, repo: Path, ddir: Path, state: dict, k: int, externals: list[str],
+              results: dict[str, dict], heading: str) -> int:  # fmt: skip
+    """Run the external debaters of round k in parallel, record every turn, append to the ledger."""
+    rdir = ddir / "rounds" / f"r{k}"
+    rdir.mkdir(parents=True, exist_ok=True)
     before = snapshot(repo, state)
 
     def one(n: str) -> tuple[str, dict]:
@@ -953,10 +970,10 @@ def cmd_round(a: argparse.Namespace) -> int:
             results[n] = res
     after = snapshot(repo, state)
     integrity = diff_snapshots(before, after)
-    report, ledger = [], [f"## Round {k}", ""]
+    report, ledger = [], [heading, ""]
     if integrity:
         ledger += ["> **Integrity failure:** " + "; ".join(integrity), ""]
-    for n in state["debaters"]:
+    for n in (n for n in state["debaters"] if n in results):
         res = results[n]
         text = res.get("text") or ""
         turn_path(ddir, k, n, "md").write_text(text, encoding="utf-8")
@@ -985,7 +1002,7 @@ def cmd_round(a: argparse.Namespace) -> int:
         )
     with (ddir / "ledger.md").open("a", encoding="utf-8") as f:
         f.write("\n" + "\n".join(ledger))
-    state["round_done"] = k
+    state["round_done"] = max(state["round_done"], k)
     state.setdefault("integrity", []).extend(f"round {k}: {x}" for x in integrity)
     save_state(ddir, state)
     failed = bool(integrity) or any(r["error"] for r in report)
@@ -993,6 +1010,42 @@ def cmd_round(a: argparse.Namespace) -> int:
                  "integrity": integrity, "turns": report,
                  "next": "debate close" if k >= state["rounds"] else "debate round"},
                 1 if failed else 0)  # fmt: skip
+
+
+def retry_turn(a: argparse.Namespace, reg: dict, repo: Path, ddir: Path, state: dict,
+               session: str | None) -> int:  # fmt: skip
+    """Run one external debater's turn of the last round again (it failed, timed out, ...).
+
+    The retried turn is as sealed as the first: its prompt holds rounds < k and the claims of rounds
+    < k only. Its previous round-k turn, claims and rulings are dropped from the state (the ledger
+    keeps the failed turn, followed by the retry).
+    """
+    k, n = state["round_done"], a.retry
+    if k < 1:
+        raise UsageError("no round to retry yet")
+    if n not in state["debaters"] or n == session:
+        raise UsageError(f"--retry takes an external debater of this debate, not {n!r}")
+    if a.turn:
+        raise UsageError("--turn and --retry are exclusive")
+    check_args(n, reg["debaters"][n])
+    if not doctor_ok(n, reg["debaters"][n]):
+        raise UsageError(
+            f"{n} has no passing admission probe for its version: debate doctor {n}"
+        )
+    state["turns"] = [
+        t for t in state["turns"] if not (t["by"] == n and t["round"] == k)
+    ]
+    state["claims"] = {
+        cid: c
+        for cid, c in state.get("claims", {}).items()
+        if not (c["by"] == n and c["round"] == k)
+    }
+    state["rulings"] = [
+        r for r in state.get("rulings", []) if not (r["by"] == n and r["round"] == k)
+    ]
+    if state["sessions"].get(n) and not any(t["by"] == n for t in state["turns"]):
+        state["sessions"][n] = None  # a first-round retry starts a fresh conversation
+    return run_round(reg, repo, ddir, state, k, [n], {}, f"## Round {k}: retry of {n}")
 
 
 def cmd_extend(a: argparse.Namespace) -> int:
@@ -1014,6 +1067,10 @@ def cmd_close(a: argparse.Namespace) -> int:
     ddir = debate_dir(repo, a.slug)
     state = load_state(ddir)
     rows = []
+    for c in state.get("claims", {}).values():  # re-check with the current rules
+        checks = [check_evidence(repo, state, ev) for ev in c["evidence"]]
+        c["evidence_ok"] = all(x == "ok" for x in checks)
+        c["tier"] = c["claimed_tier"] if c["evidence_ok"] else "T0"
     for c in sorted(
         state.get("claims", {}).values(), key=lambda c: (c["round"], c["id"])
     ):
@@ -1075,6 +1132,9 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("round", help="run the next round (all debaters in parallel)")
     s.add_argument("slug", nargs="?")
     s.add_argument("--turn", help="the live session's turn for this round (a file)")
+    s.add_argument(
+        "--retry", metavar="NAME", help="run NAME's turn of the last round again"
+    )
     s.set_defaults(fn=cmd_round)
 
     s = sub.add_parser("extend", help="add rounds")
