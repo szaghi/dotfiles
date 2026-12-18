@@ -36,7 +36,9 @@ $DB init <slug> --question-file q.md --source paper.pdf --source src/scheme.F90 
   headless Claude without this conversation. List the others with `cat ~/.claude/skills/debate/debaters.toml`.
 - Each external debater needs a passing admission probe for its current CLI version:
   `$DB doctor agy codex`. It proves the debater cannot write (turn 1 and a resumed turn) and is cached
-  until the CLI or its registry entry changes. `round` refuses a debater without one.
+  until the CLI version, its registry entry or the `debate` script itself changes (the cache is keyed
+  on the script's sha256, so a `git pull` that touches it asks for a new probe). `round` refuses a
+  debater without one.
 
 ## Each round
 
