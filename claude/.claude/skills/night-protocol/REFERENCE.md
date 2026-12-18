@@ -64,13 +64,18 @@ The cost is a clean build per gate, so use it for the step's real gate, not for 
 ## Cleaning up: `night clean`
 
 The night directory outlives the commits on purpose, because it holds the drafted comments and the
-decisions left to the owner. `clean` deletes it only when both of these hold:
+decisions left to the owner. `clean` deletes it only when all of these hold:
 
 - **committed:** the last step's tree is the tree of some commit in `base..HEAD`. An exact tree
   match means a squash of the whole chain counts. A last step amended in the morning does not, and
   neither does a rebase onto a moved upstream: use `--force` then.
 - **no draft to post:** no `*.comment.md` is left. Posted drafts are renamed `*.comment.posted.md`
   and do not block; nights from before that convention need the posted ones renamed, or `--force`.
+- **nothing left for the owner:** no top-level file that `night` does not write (`base`, `chain`,
+  `preexisting`, `issue`, `LOG.md`, the steps' `.msg .patch .files .tree .plan`, `gate-*.log`) and
+  that is not a draft. Such a file is a deliverable: a patch for another repository, an issue-body
+  draft. Move it out of the night (or apply it), then clean. Subdirectories (the night's own scripts,
+  scratch data) are not checked. `night status` lists these files too.
 
 It also removes `.night/current` when that link points at the deleted night. When `.night/` ends up
 empty it removes the directory and the `/.night/` line in `.git/info/exclude`. It never touches the
@@ -100,6 +105,7 @@ shell does not necessarily have `~/.scripts` on its PATH (see `claude-remote` in
 | 11-02 FOSSIL, 11-04 figure | Nights used in short day-time bursts interleaved with staging and commits; `commit` refused (staged index, HEAD moved) | Rule 7; `init` refuses a staged index; `snap` warns on HEAD or index moving |
 | 11-04 FOSSIL, adam | `HANDOFF-*.md` in the root, warned about at every `init`, at risk of landing in step 01 | Pre-existing changes recorded and excluded |
 | 10-30 → 11-05, all repos | Posted drafts left in place; up to 15 nights per repo cleaned by hand | `*.comment.posted.md`; `night clean` |
+| 12-18 adam | `night clean` deleted a skill patch and an issue-body draft left for the owner in the night; both rebuilt from the agent's scratch copies | `clean` keeps a night holding files `night` does not write; `status` lists them |
 | 10-27 → 11-24, all repos | The plan issue lagged the night until the drafts were posted by hand; "is the issue updated?" asked 7+ times | `issue`, `NN-slug.plan`, targeted drafts; `night commit` runs `plan-issue sync` |
 
 ## Project overrides

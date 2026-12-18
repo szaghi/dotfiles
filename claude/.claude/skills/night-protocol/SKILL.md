@@ -92,7 +92,8 @@ The owner is unavailable. Keep working through the plan; the owner keeps commit 
    drafts it skipped (no target line) when the owner asks, renaming each `*.comment.posted.md`; drop
    night-only memories.
 4. Tell the owner to run `night clean` (owner only, TTY). It deletes the night directory once
-   `night status` reports `committed: yes` and no draft is left to post; `--all` covers older nights,
-   `--force` skips both checks. Claude can preview it with `$NIGHT clean --dry-run`.
+   `night status` reports `committed: yes`, no draft is left to post and no file is left for the owner
+   (a patch for another repository, an issue-body draft: `status` lists them; move them out first);
+   `--all` covers older nights, `--force` skips the checks. Claude can preview it with `$NIGHT clean --dry-run`.
 
 Design, file layout and past failure modes: [REFERENCE.md](REFERENCE.md).

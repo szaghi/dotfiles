@@ -11,7 +11,8 @@
 #   night status                  base, steps, drafts, committed or not
 #   night commit [--dry-run]      owner only (needs a TTY): commit every step
 #   night clean [--all] [--force] [--dry-run]
-#                                 owner only: delete the night once it is committed
+#                                 owner only: delete the night once it is committed, no draft
+#                                 is left to post and no file is left for the owner
 #
 # NIGHT_DIR overrides the active night directory (default .night/current).
 set -euo pipefail
@@ -262,6 +263,28 @@ head_state() {
    fi
 }
 
+# Top-level files of night $1 that 'night' does not write and that are not drafts: things left
+# for the owner (a patch for another repository, an issue-body draft). One name per line.
+# Subdirectories (a night's own scripts, scratch data) are not listed.
+night_extras() {
+   local d=$1 f name step prev tree ext
+   local -A own=([base]=1 [chain]=1 [preexisting]=1 [issue]=1 [LOG.md]=1)
+   if [[ -f $d/chain ]]; then
+      while read -r step prev tree; do
+         for ext in msg patch files tree plan; do own[$step.$ext]=1; done
+      done < "$d/chain"
+   fi
+   for f in "$d"/* "$d"/.[!.]*; do
+      [[ -f $f && ! -L $f ]] || continue
+      name=${f##*/}
+      [[ -n ${own[$name]:-} ]] && continue
+      case $name in
+         *.comment.md | *.comment.posted.md | gate-*.log | candidate.tree) continue ;;
+      esac
+      printf '%s\n' "$name"
+   done
+}
+
 cmd_status() {
    local dir step prev tree subj n
    dir=$(night_dir)
@@ -278,8 +301,12 @@ cmd_status() {
    local -a drafts=("$dir"/*.comment.md) posted=("$dir"/*.comment.posted.md)
    printf 'drafts: %d to post%s, %d posted\n' "${#drafts[@]}" \
       "$( ((${#drafts[@]})) && printf ' (%s)' "${drafts[*]##*/}")" "${#posted[@]}"
+   local -a extras
+   mapfile -t extras < <(night_extras "$dir")
+   ((${#extras[@]})) && printf 'left for the owner: %d file(s) (%s): move them out before clean\n' \
+      "${#extras[@]}" "${extras[*]}"
    if night_committed "$dir"; then
-      echo "committed: yes ('night clean' removes this night once no draft is left to post)"
+      echo "committed: yes ('night clean' removes this night once no draft and no file is left for the owner)"
    else
       echo "committed: no"
    fi
@@ -346,7 +373,7 @@ plan_sync() {
 # on in the commits, only the snapshots, patches, LOG.md and drafts go.
 cmd_clean() {
    local all=0 force=0 dry=0 rc=0 d cur exclude
-   local -a dirs=() why=() drafts=()
+   local -a dirs=() why=() drafts=() extras=()
    while (($#)); do
       case $1 in
          --all) all=1 ;;
@@ -380,6 +407,8 @@ cmd_clean() {
       fi
       drafts=("$d"/*.comment.md)
       ((${#drafts[@]})) && why+=("${#drafts[@]} draft(s) not posted: ${drafts[*]##*/}")
+      mapfile -t extras < <(night_extras "$d")
+      ((${#extras[@]})) && why+=("${#extras[@]} file(s) left for the owner, move them out first: ${extras[*]}")
       if ((${#why[@]})) && ((!force)); then
          say "keep   $d: $(printf '%s; ' "${why[@]}" | sed 's/; $//') (--force removes it)"
          rc=1
