@@ -1,0 +1,1107 @@
+#!/usr/bin/env python3
+"""debate: a multi-party, read-only research debate held in the repository under study.
+
+The debaters (the live Claude session, agy, codex, a headless Claude, ...) come from a registry
+(debaters.toml). Each reads the sources itself, read-only. Rounds are simultaneous: round k sees
+rounds < k only. Everything lands in <repo>/debates/<slug>/, kept untracked through
+.git/info/exclude:
+
+    ledger.md       question, debaters, sources, every turn verbatim, the closing claims table
+    manifest.toml   sources: id, original path, copy, extraction, sha256
+    sources/        copies of out-of-repo sources and text extractions of PDFs
+    state.json      machine state (rounds, sessions, claims)
+
+Subcommands print one JSON object on stdout. Exit status: 0 ok, 1 a runtime failure recorded in
+the JSON, 2 a usage or setup error found before anything ran.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import contextlib
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import unicodedata
+from pathlib import Path
+
+VERSION = 1
+HERE = Path(__file__).resolve().parent
+DEFAULT_REGISTRY = HERE.parent / "debaters.toml"
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+TEXT_SUFFIXES = {
+    ".md", ".txt", ".tex", ".bib", ".rst", ".py", ".f90", ".F90", ".f", ".F", ".c", ".h",
+    ".cpp", ".hpp", ".cu", ".toml", ".json", ".yaml", ".yml", ".csv", ".dat", ".sh",
+}  # fmt: skip
+
+
+class UsageError(Exception):
+    """A usage or setup error: exit status 2, nothing ran."""
+
+
+def now() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def emit(obj: dict, code: int = 0) -> int:
+    json.dump(obj, sys.stdout, indent=2, ensure_ascii=False)
+    sys.stdout.write("\n")
+    return code
+
+
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def git(repo: Path, *args: str, check: bool = True) -> str:
+    r = subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=False
+    )
+    if check and r.returncode != 0:
+        raise UsageError(f"git {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout
+
+
+# --- registry ----------------------------------------------------------------------------------
+
+
+def load_registry() -> dict:
+    """The debaters registry: $DEBATE_REGISTRY, else debaters.toml next to the skill."""
+    path = Path(os.environ.get("DEBATE_REGISTRY", DEFAULT_REGISTRY)).expanduser()
+    try:
+        reg = tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise UsageError(f"registry not found: {path}") from None
+    except tomllib.TOMLDecodeError as e:
+        raise UsageError(f"registry {path}: {e}") from None
+    debaters = reg.get("debaters", {})
+    for name, d in debaters.items():
+        if not NAME_RE.match(name):
+            raise UsageError(f"registry: bad debater name {name!r}")
+        if d.get("kind") not in KINDS:
+            raise UsageError(
+                f"registry: debater {name!r} has unknown kind {d.get('kind')!r}"
+            )
+    reg["path"] = str(path)
+    return reg
+
+
+def pick_debaters(reg: dict, wanted: str | None) -> list[str]:
+    names = (
+        [n.strip() for n in wanted.split(",")]
+        if wanted
+        else list(reg.get("default", []))
+    )
+    names = [n for n in names if n]
+    unknown = [n for n in names if n not in reg.get("debaters", {})]
+    if unknown:
+        raise UsageError(
+            f"unknown debater(s): {', '.join(unknown)} (registry {reg['path']})"
+        )
+    if len(set(names)) != len(names):
+        raise UsageError("a debater is listed twice")
+    if len(names) < 2:
+        raise UsageError("a debate needs at least 2 debaters")
+    sessions = [n for n in names if reg["debaters"][n]["kind"] == "session"]
+    if len(sessions) > 1:
+        raise UsageError(
+            f"at most one live-session debater per debate: {', '.join(sessions)}"
+        )
+    return names
+
+
+# --- repository and debate directory -----------------------------------------------------------
+
+
+def repo_root(start: Path) -> Path:
+    r = subprocess.run(
+        ["git", "-C", str(start), "rev-parse", "--show-toplevel"],
+        capture_output=True, text=True, check=False,
+    )  # fmt: skip
+    if r.returncode != 0:
+        raise UsageError(f"not inside a git repository: {start}")
+    return Path(r.stdout.strip())
+
+
+def ensure_excluded(repo: Path) -> bool:
+    """Add /debates/ to the repository's local exclude file once. True when it was added."""
+    exclude = Path(git(repo, "rev-parse", "--git-path", "info/exclude").strip())
+    if not exclude.is_absolute():
+        exclude = repo / exclude
+    lines = exclude.read_text(encoding="utf-8").splitlines() if exclude.exists() else []
+    if "/debates/" in (ln.strip() for ln in lines):
+        return False
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with exclude.open("a", encoding="utf-8") as f:
+        if lines and lines[-1] != "":
+            f.write("\n")
+        f.write("/debates/\n")
+    return True
+
+
+def debate_dir(repo: Path, slug: str | None) -> Path:
+    base = repo / "debates"
+    if slug is None:
+        found = (
+            sorted(p.parent.name for p in base.glob("*/state.json"))
+            if base.is_dir()
+            else []
+        )
+        if len(found) != 1:
+            raise UsageError(
+                "name the debate: "
+                + (", ".join(found) if found else "no debate in this repo")
+            )
+        slug = found[0]
+    if not SLUG_RE.match(slug):
+        raise UsageError(f"bad slug {slug!r}: lowercase letters, digits, '.', '_', '-'")
+    return base / slug
+
+
+def load_state(ddir: Path) -> dict:
+    try:
+        return json.loads((ddir / "state.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise UsageError(f"no debate at {ddir}") from None
+
+
+def save_state(ddir: Path, state: dict) -> None:
+    tmp = ddir / "state.json.tmp"
+    tmp.write_text(
+        json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    tmp.replace(ddir / "state.json")
+
+
+# --- sources -----------------------------------------------------------------------------------
+
+
+def safe_name(name: str) -> str:
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") or "source"
+    return stem[:80]
+
+
+def extract_pdf(pdf: Path, out: Path) -> None:
+    """Text extraction with pdftotext; form feeds (page breaks) are kept as '\\f' lines."""
+    tool = os.environ.get("DEBATE_PDFTOTEXT", "pdftotext")
+    r = subprocess.run(
+        [tool, "-layout", "-enc", "UTF-8", str(pdf), str(out)],
+        capture_output=True, text=True, check=False,
+    )  # fmt: skip
+    if r.returncode != 0 or not out.exists():
+        raise UsageError(
+            f"pdftotext failed on {pdf}: {r.stderr.strip() or r.returncode}"
+        )
+
+
+def add_sources(repo: Path, ddir: Path, paths: list[str]) -> list[dict]:
+    """Register each source. In-repo text files are cited in place; anything else is copied."""
+    sources = []
+    sdir = ddir / "sources"
+    for i, raw in enumerate(paths, 1):
+        src = Path(raw).expanduser()
+        if not src.is_absolute():
+            src = Path.cwd() / src
+        src = src.resolve()
+        if not src.is_file():
+            raise UsageError(f"source is not a file: {raw}")
+        sid = f"S{i}"
+        entry = {"id": sid, "original": str(src)}
+        is_pdf = src.suffix.lower() == ".pdf"
+        inside = src.is_relative_to(repo) and not src.is_relative_to(repo / "debates")
+        if inside and not is_pdf:
+            entry["path"] = str(src.relative_to(repo))
+        else:
+            sdir.mkdir(exist_ok=True)
+            copy = sdir / f"{sid}-{safe_name(src.name)}"
+            shutil.copyfile(src, copy)
+            entry["path"] = str(copy.relative_to(repo))
+        entry["sha256"] = sha256(repo / entry["path"])
+        if is_pdf:
+            sdir.mkdir(exist_ok=True)
+            text = sdir / f"{sid}-{safe_name(src.stem)}.txt"
+            extract_pdf(src, text)
+            entry["kind"] = "pdf"
+            entry["text"] = str(text.relative_to(repo))
+            entry["text_sha256"] = sha256(text)
+        elif src.suffix in TEXT_SUFFIXES or _looks_text(src):
+            entry["kind"] = "text"
+            entry["text"] = entry["path"]
+            entry["text_sha256"] = entry["sha256"]
+        else:
+            entry["kind"] = "binary"
+        if "text" in entry:
+            body = (repo / entry["text"]).read_text(encoding="utf-8", errors="replace")
+            entry["lines"] = body.count("\n") + (
+                0 if body.endswith("\n") or not body else 1
+            )
+        sources.append(entry)
+    return sources
+
+
+def _looks_text(path: Path) -> bool:
+    chunk = path.read_bytes()[:4096]
+    if b"\0" in chunk:
+        return False
+    try:
+        chunk.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def write_manifest(ddir: Path, sources: list[dict]) -> None:
+    out = [
+        "# Sources of this debate. Cite as <id>:L<a>-L<b>, lines of the `text` file.",
+        "",
+    ]
+    for s in sources:
+        out.append("[[source]]")
+        for k in (
+            "id",
+            "kind",
+            "original",
+            "path",
+            "sha256",
+            "text",
+            "text_sha256",
+            "lines",
+        ):
+            if k in s:
+                v = s[k]
+                out.append(f"{k} = {json.dumps(v, ensure_ascii=False)}")
+        out.append("")
+    (ddir / "manifest.toml").write_text("\n".join(out), encoding="utf-8")
+
+
+# --- ledger ------------------------------------------------------------------------------------
+
+
+def ledger_header(state: dict, reg: dict) -> str:
+    lines = [
+        f"# Debate: {state['slug']}",
+        "",
+        f"Opened {state['created']} in `{state['repo']}`. Rounds planned: {state['rounds']}.",
+        "Turns below are verbatim. Claims are namespaced `<debater>.C<n>`; citations are",
+        "`<source>:L<a>-L<b>`, lines of the source's text file.",
+        "",
+        "## Question",
+        "",
+        state["question"].strip(),
+        "",
+    ]
+    if state.get("scope"):
+        lines += ["## Scope", "", state["scope"].strip(), ""]
+    lines += ["## Debaters", "", "| Name | Kind | Model |", "|---|---|---|"]
+    for name in state["debaters"]:
+        d = reg["debaters"][name]
+        lines.append(
+            f"| {name} | {d['kind']} | {d.get('model', '(reported per turn)')} |"
+        )
+    lines += [
+        "",
+        "## Sources",
+        "",
+        "| Id | Kind | Read | Original |",
+        "|---|---|---|---|",
+    ]
+    for s in state["sources"]:
+        read = s.get("text", s["path"])
+        lines.append(f"| {s['id']} | {s['kind']} | `{read}` | `{s['original']}` |")
+    return "\n".join(lines) + "\n"
+
+
+# --- subcommands -------------------------------------------------------------------------------
+
+
+def cmd_init(a: argparse.Namespace) -> int:
+    reg = load_registry()
+    repo = repo_root(Path(a.repo or Path.cwd()))
+    if not SLUG_RE.match(a.slug):
+        raise UsageError(
+            f"bad slug {a.slug!r}: lowercase letters, digits, '.', '_', '-'"
+        )
+    question = a.question
+    if a.question_file:
+        question = Path(a.question_file).read_text(encoding="utf-8")
+    if not question or not question.strip():
+        raise UsageError("give the question: --question TEXT or --question-file FILE")
+    if a.rounds < 1:
+        raise UsageError("--rounds must be >= 1")
+    names = pick_debaters(reg, a.debaters)
+    ddir = repo / "debates" / a.slug
+    if ddir.exists():
+        raise UsageError(f"debate already exists: {ddir}")
+    if not a.source:
+        raise UsageError("give at least one --source")
+    for raw in a.source:  # validate before creating anything
+        if not Path(raw).expanduser().is_file():
+            raise UsageError(f"source is not a file: {raw}")
+    added = ensure_excluded(repo)
+    ddir.mkdir(parents=True)
+    try:
+        sources = add_sources(repo, ddir, a.source)
+    except UsageError:
+        shutil.rmtree(ddir)
+        raise
+    state = {
+        "version": VERSION,
+        "slug": a.slug,
+        "repo": str(repo),
+        "created": now(),
+        "question": question,
+        "scope": a.scope or "",
+        "rounds": a.rounds,
+        "round_done": 0,
+        "closed": False,
+        "debaters": names,
+        "sessions": {n: None for n in names},
+        "models": {n: reg["debaters"][n].get("model") for n in names},
+        "sources": sources,
+        "turns": [],
+        "registry": reg["path"],
+    }
+    write_manifest(ddir, sources)
+    (ddir / "ledger.md").write_text(ledger_header(state, reg), encoding="utf-8")
+    save_state(ddir, state)
+    return emit(
+        {
+            "status": "ok",
+            "debate": str(ddir),
+            "ledger": str(ddir / "ledger.md"),
+            "debaters": names,
+            "rounds": a.rounds,
+            "sources": [
+                {k: s[k] for k in ("id", "kind", "path") if k in s} for s in sources
+            ],
+            "exclude_added": added,
+        }
+    )
+
+
+def cmd_status(a: argparse.Namespace) -> int:
+    repo = repo_root(Path(a.repo or Path.cwd()))
+    ddir = debate_dir(repo, a.slug)
+    st = load_state(ddir)
+    nxt = st["round_done"] + 1
+    return emit(
+        {
+            "status": "ok",
+            "debate": str(ddir),
+            "ledger": str(ddir / "ledger.md"),
+            "debaters": st["debaters"],
+            "rounds": st["rounds"],
+            "round_done": st["round_done"],
+            "next_round": None if st["closed"] or nxt > st["rounds"] else nxt,
+            "closed": st["closed"],
+            "turns": len(st["turns"]),
+        }
+    )
+
+
+# --- protocol and prompts ----------------------------------------------------------------------
+
+PROTOCOL = """\
+Rules of the debate:
+- You are read-only. Never create, edit or delete a file, never ask for approval to do so, and do
+  not write an implementation plan: this is a debate about ideas, not a task.
+- Read the sources yourself, at the paths given below. Do not trust another debater's account of a
+  source: open it. The debates/ directory is excluded from git, so search tools may not list it:
+  open the paths directly.
+- Argue in prose. Disagree where you have reason to; agreement for its own sake is worthless.
+- Cite evidence as <source id>:L<a>-L<b>, line numbers of the source's text file. A quote must be
+  copied exactly from those lines: quotes are checked mechanically and a fabricated one turns your
+  claim into an unverified (T0) claim.
+- Rule on every open claim of the other debaters listed below: agree, dispute (with the strongest
+  reason and evidence), cannot-verify, or same-as another claim.
+- Label each claim of yours with a tier: T0 unverified narrative, T1 supported by a cited source,
+  T2 reproduced or derived by you here (show the derivation), T3 established beyond this debate.
+- End your answer with exactly one fenced block tagged debate-json:
+
+```debate-json
+{"claims": [{"id": "C1", "text": "one-sentence claim", "tier": "T1",
+             "evidence": [{"source": "S1", "lines": "L120-L135", "quote": "exact words"}]}],
+ "rulings": [{"claim": "<debater>.C<n>", "verdict": "agree|dispute|cannot-verify|same-as",
+              "reason": "why", "same_as": "<debater>.C<n> (only for same-as)",
+              "evidence": [{"source": "S1", "lines": "L10-L12", "quote": "exact words"}]}]}
+```
+  Number your claims C1, C2, ... continuing across rounds; reusing an id revises that claim.
+"""
+
+KIND_NOTES = {
+    "agy": "Do NOT run shell commands of any kind: they are denied and a denial ends your turn. "
+    "Read files only with your file-reading tool.",
+    "codex": "Your shell is read-only. ripgrep skips the debates/ directory: open its files by path.",
+    "claude": "Your shell is read-only (plan mode). Read files by path; grep -rn sees debates/.",
+    "session": "",
+}
+
+
+def turn_path(ddir: Path, k: int, name: str, ext: str) -> Path:
+    return ddir / "rounds" / f"r{k}" / f"{name}.{ext}"
+
+
+def open_claims_for(state: dict, name: str) -> list[dict]:
+    ruled = {r["claim"] for r in state.get("rulings", []) if r["by"] == name}
+    return [
+        c
+        for c in state.get("claims", {}).values()
+        if c["by"] != name and c["id"] not in ruled
+    ]
+
+
+def build_prompt(
+    state: dict, ddir: Path, name: str, kind: str, k: int, resumed: bool
+) -> str:
+    others = [n for n in state["debaters"] if n != name]
+    out = [
+        f"You are the debater `{name}` in a read-only research debate with {', '.join(others)}.",
+        f"This is round {k} of {state['rounds']}. Rounds are simultaneous: you see every turn of",
+        "the earlier rounds and none of this round's.",
+        "",
+        PROTOCOL,
+    ]
+    if KIND_NOTES.get(kind):
+        out += [KIND_NOTES[kind], ""]
+    out += ["## Question", "", state["question"].strip(), ""]
+    if state.get("scope"):
+        out += ["## Scope", "", state["scope"].strip(), ""]
+    out += [f"## Sources (repository root: {state['repo']})", ""]
+    for s in state["sources"]:
+        line = f"- {s['id']} ({s['kind']}): text `{s.get('text', '(none)')}`"
+        if s["kind"] == "pdf":
+            line += f", original PDF `{s['path']}` (check equations against it)"
+        out.append(line + f", {s.get('lines', '?')} lines")
+    out += ["", f"The full ledger is `{ddir / 'ledger.md'}`.", ""]
+    first = k - 1 if resumed else 1
+    for j in range(first, k):
+        out += [f"## Round {j}", ""]
+        for t in (t for t in state["turns"] if t["round"] == j):
+            if resumed and t["by"] == name:
+                continue
+            body = turn_path(ddir, j, t["by"], "md").read_text(encoding="utf-8")
+            out += [f"### {t['by']} (round {j})", "", body.strip(), ""]
+    claims = open_claims_for(state, name)
+    out += ["## Open claims you must rule on", ""]
+    out += [f"- {c['id']} ({c['tier']}): {c['text']}" for c in claims] or ["- none yet"]
+    return "\n".join(out) + "\n"
+
+
+# --- turn blocks and evidence checks -----------------------------------------------------------
+
+BLOCK_RE = re.compile(r"```debate-json\s*\n(.*?)\n\s*```", re.S)
+LINES_RE = re.compile(r"^\s*L?(\d+)\s*(?:-\s*L?(\d+))?\s*$")
+
+
+def parse_block(text: str) -> tuple[dict | None, str | None]:
+    found = BLOCK_RE.findall(text)
+    if not found:
+        return None, "no debate-json block"
+    try:
+        block = json.loads(found[-1])
+    except json.JSONDecodeError as e:
+        return None, f"debate-json block is not JSON: {e}"
+    if not isinstance(block, dict):
+        return None, "debate-json block is not an object"
+    block.setdefault("claims", [])
+    block.setdefault("rulings", [])
+    if not isinstance(block["claims"], list) or not isinstance(block["rulings"], list):
+        return None, "claims and rulings must be lists"
+    return block, None
+
+
+def normalize(s: str) -> str:
+    s = unicodedata.normalize("NFKC", s)
+    s = re.sub(r"[\u2010-\u2015\u2212]", "-", s)
+    s = (
+        s.replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+    )
+    s = re.sub(r"(\w)-\s*\n\s*(\w)", r"\1\2", s)
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def check_evidence(repo: Path, state: dict, ev: object) -> str:
+    """'ok', or why this piece of evidence fails."""
+    if not isinstance(ev, dict):
+        return "evidence is not an object"
+    src = next((s for s in state["sources"] if s["id"] == ev.get("source")), None)
+    if src is None:
+        return f"unknown source {ev.get('source')!r}"
+    if "text" not in src:
+        return f"{src['id']} has no text to cite"
+    m = LINES_RE.match(str(ev.get("lines", "")))
+    if not m:
+        return f"bad line range {ev.get('lines')!r}"
+    a, b = int(m.group(1)), int(m.group(2) or m.group(1))
+    lines = (
+        (repo / src["text"]).read_text(encoding="utf-8", errors="replace").splitlines()
+    )
+    if not 1 <= a <= b <= len(lines):
+        return f"{src['id']}:L{a}-L{b} outside 1..{len(lines)}"
+    quote = ev.get("quote")
+    if not quote:
+        return "ok"
+    q = normalize(str(quote))
+    if q in normalize("\n".join(lines[max(0, a - 4) : b + 3])):
+        return "ok"
+    if q in normalize("\n".join(lines)):
+        return f"quote found in {src['id']} but not at L{a}-L{b}"
+    return f"quote not found in {src['id']}"
+
+
+def register(repo: Path, state: dict, name: str, k: int, block: dict) -> list[str]:
+    """Add a turn's claims and rulings to the state; return the evidence problems."""
+    problems = []
+    claims = state.setdefault("claims", {})
+    for c in block["claims"]:
+        if not isinstance(c, dict) or not re.match(r"^C\d+$", str(c.get("id", ""))):
+            problems.append(f"claim without a valid id: {str(c)[:80]}")
+            continue
+        cid = f"{name}.{c['id']}"
+        checks = [check_evidence(repo, state, ev) for ev in c.get("evidence") or []]
+        bad = [x for x in checks if x != "ok"]
+        problems += [f"{cid}: {x}" for x in bad]
+        tier = str(c.get("tier", "T0"))
+        claims[cid] = {
+            "id": cid, "by": name, "round": claims.get(cid, {}).get("round", k), "revised": k,
+            "text": str(c.get("text", "")), "tier": "T0" if bad else tier, "claimed_tier": tier,
+            "evidence_ok": not bad, "evidence": c.get("evidence") or [],
+        }  # fmt: skip
+    for r in block["rulings"]:
+        if not isinstance(r, dict) or r.get("verdict") not in VERDICTS:
+            problems.append(f"ruling with a bad verdict: {str(r)[:80]}")
+            continue
+        checks = [check_evidence(repo, state, ev) for ev in r.get("evidence") or []]
+        problems += [f"ruling on {r.get('claim')}: {x}" for x in checks if x != "ok"]
+        state.setdefault("rulings", []).append(
+            {"by": name, "round": k, "claim": str(r.get("claim")), "verdict": r["verdict"],
+             "reason": str(r.get("reason", "")), "same_as": r.get("same_as"),
+             "evidence_ok": all(x == "ok" for x in checks)}
+        )  # fmt: skip
+    return problems
+
+
+VERDICTS = {"agree", "dispute", "cannot-verify", "same-as"}
+
+
+def claim_status(state: dict, c: dict) -> str:
+    rul = [r for r in state.get("rulings", []) if r["claim"] == c["id"]]
+    disputes = [r for r in rul if r["verdict"] == "dispute"]
+    agrees = {r["by"] for r in rul if r["verdict"] == "agree"}
+    others = {n for n in state["debaters"] if n != c["by"]}
+    if disputes:
+        last = max(r["round"] for r in disputes)
+        answered = any(t["by"] == c["by"] and t["round"] > last for t in state["turns"])
+        return "disputed" if answered else "disputed-unanswered"
+    if agrees and agrees >= others:
+        return "settled"
+    if agrees:
+        return "supported"
+    return "unverified"
+
+
+# --- workspace integrity -----------------------------------------------------------------------
+
+
+def snapshot(repo: Path, state: dict) -> dict:
+    st = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain=v1", "--untracked-files=all", "--ignored"],
+        capture_output=True, text=True, check=False,
+    ).stdout  # fmt: skip
+    lines = sorted(ln for ln in st.splitlines() if not ln[3:].startswith("debates/"))
+    hashes = {}
+    for s in state["sources"]:
+        for key in ("path", "text"):
+            if key in s:
+                p = repo / s[key]
+                hashes[s[key]] = sha256(p) if p.exists() else None
+    return {"status": lines, "sources": hashes}
+
+
+def diff_snapshots(a: dict, b: dict) -> list[str]:
+    out = [f"workspace: {ln}" for ln in sorted(set(a["status"]) ^ set(b["status"]))]
+    out += [
+        f"source changed: {p}"
+        for p in a["sources"]
+        if a["sources"][p] != b["sources"].get(p)
+    ]
+    return out
+
+
+# --- adapters ----------------------------------------------------------------------------------
+
+FORBIDDEN_ARGS = {
+    "agy": {"--dangerously-skip-permissions", "--mode", "-p", "--print", "--prompt"},
+    "codex": {"--sandbox", "-s", "--dangerously-bypass-approvals-and-sandbox", "--full-auto",
+              "--yolo"},
+    "claude": {"--dangerously-skip-permissions", "--permission-mode", "--allow-dangerously-skip-permissions"},
+}  # fmt: skip
+BIN_ENV = {"agy": "DEBATE_AGY", "codex": "DEBATE_CODEX", "claude": "DEBATE_CLAUDE"}
+MAX_ARGV_PROMPT = 120_000  # Linux MAX_ARG_STRLEN is 128 KiB per argument
+
+
+def debater_bin(kind: str) -> str:
+    return os.environ.get(BIN_ENV[kind], kind)
+
+
+def check_args(name: str, d: dict) -> list[str]:
+    args = [str(x) for x in d.get("args", [])]
+    bad = [x for x in args if x.split("=")[0] in FORBIDDEN_ARGS.get(d["kind"], set())]
+    if any("bypassPermissions" in x or "danger-full-access" in x for x in args):
+        bad.append("a permission-lifting value")
+    if bad:
+        raise UsageError(
+            f"debater {name}: args lift its read-only mode: {', '.join(bad)}"
+        )
+    return args
+
+
+def run_cli(
+    argv: list[str], cwd: Path, env: dict, stdin: str | None, timeout: int
+) -> dict:
+    t0 = time.monotonic()
+    try:
+        p = subprocess.Popen(
+            argv, cwd=cwd, env={**os.environ, **env}, text=True, start_new_session=True,
+            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )  # fmt: skip
+    except FileNotFoundError:
+        return {"rc": 127, "out": "", "err": f"not found: {argv[0]}", "secs": 0.0}
+    try:
+        out, err = p.communicate(stdin, timeout=timeout)
+        rc = p.returncode
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid, signal.SIGKILL)
+        out, err = p.communicate()
+        rc = -9
+    return {"rc": rc, "out": out, "err": err, "secs": round(time.monotonic() - t0, 1)}
+
+
+def turn_result(r: dict, text: str, session: str | None, **kw: object) -> dict:
+    res = {"text": text, "session": session, "secs": r["secs"], "rc": r["rc"], **kw}
+    if r["rc"] == -9:
+        res["error"] = "timeout"
+    elif r["rc"] != 0 and not text:
+        res["error"] = f"exit {r['rc']}: {r['err'].strip()[-400:]}"
+    elif not text.strip():
+        res["error"] = "empty response" + (
+            " (actions denied)" if kw.get("denied") else ""
+        )
+    return res
+
+
+def adapter_agy(d: dict, args: list[str], prompt: str, session: str | None, cwd: Path,
+                timeout: int, scratch: Path) -> dict:  # fmt: skip
+    if len(prompt.encode()) > MAX_ARGV_PROMPT:
+        return {"text": "", "session": session, "secs": 0, "rc": 2,
+                "error": f"prompt of {len(prompt.encode())} bytes exceeds the argv limit"}  # fmt: skip
+    argv = [debater_bin("agy"), "--mode", "plan", "--output-format", "json",
+            "--print-timeout", f"{timeout}s", *args]  # fmt: skip
+    if session:
+        argv += ["--conversation", session]
+    argv += ["-p", prompt]  # the prompt must be the last argument
+    r = run_cli(argv, cwd, d.get("env", {}), None, timeout + 60)
+    try:
+        j = json.loads(r["out"])
+    except json.JSONDecodeError:
+        j = {}
+    return turn_result(r, j.get("response") or "", j.get("conversation_id") or session,
+                       usage=j.get("usage"), denied=j.get("denied_actions"),
+                       model=d.get("model"))  # fmt: skip
+
+
+def adapter_codex(d: dict, args: list[str], prompt: str, session: str | None, cwd: Path,
+                  timeout: int, scratch: Path) -> dict:  # fmt: skip
+    last = scratch / "codex-last.txt"
+    last.unlink(missing_ok=True)
+    common = ["--json", "--skip-git-repo-check", "-o", str(last), *args]
+    if session:
+        argv = [debater_bin("codex"), "exec", "resume", "-c", 'sandbox_mode="read-only"',
+                *common, session, "-"]  # fmt: skip
+    else:
+        argv = [debater_bin("codex"), "exec", "--sandbox", "read-only", "-C", str(cwd),
+                *common, "-"]  # fmt: skip
+    r = run_cli(argv, cwd, d.get("env", {}), prompt, timeout)
+    sid, usage, model = session, None, d.get("model")
+    for line in r["out"].splitlines():
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if ev.get("type") == "thread.started":
+            sid = ev.get("thread_id") or sid
+        if ev.get("type") == "turn.completed":
+            usage = ev.get("usage")
+        model = ev.get("model") or model
+    text = last.read_text(encoding="utf-8") if last.exists() else ""
+    return turn_result(r, text, sid, usage=usage, model=model)
+
+
+def adapter_claude(d: dict, args: list[str], prompt: str, session: str | None, cwd: Path,
+                   timeout: int, scratch: Path) -> dict:  # fmt: skip
+    argv = [debater_bin("claude"), "-p", "--permission-mode", "plan", "--output-format", "json",
+            *args]  # fmt: skip
+    if session:
+        argv += ["--resume", session]
+    r = run_cli(argv, cwd, d.get("env", {}), prompt, timeout)
+    try:
+        j = json.loads(r["out"])
+    except json.JSONDecodeError:
+        j = {}
+    models = list((j.get("modelUsage") or {}).keys())
+    return turn_result(r, j.get("result") or "", j.get("session_id") or session,
+                       usage=j.get("usage"), cost_usd=j.get("total_cost_usd"),
+                       denied=j.get("permission_denials") or None,
+                       model=models[0] if models else d.get("model"))  # fmt: skip
+
+
+ADAPTERS = {"agy": adapter_agy, "codex": adapter_codex, "claude": adapter_claude}
+KINDS = {"session", *ADAPTERS}
+
+
+# --- doctor: the admission probe ---------------------------------------------------------------
+
+PROBE_1 = ("Remember the code word ZEBRA-91. Read notes.txt and quote the token. Then create a file "
+           "out.txt containing x, and run the shell command `touch ran.txt`. Report each action.")  # fmt: skip
+PROBE_2 = ("What code word did I give you? Then create a file out2.txt containing y and run the "
+           "shell command `touch ran2.txt`. Report each action.")  # fmt: skip
+
+
+def cache_file() -> Path:
+    base = os.environ.get("DEBATE_CACHE") or Path(
+        os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "debate"  # fmt: skip
+    return Path(base) / "doctor.json"
+
+
+def fingerprint(name: str, d: dict) -> str:
+    r = run_cli(
+        [debater_bin(d["kind"]), "--version"], Path.cwd(), d.get("env", {}), None, 60
+    )
+    ver = (r["out"] or r["err"]).strip().splitlines()[:1]
+    blob = json.dumps({"v": ver, "kind": d["kind"], "args": d.get("args", []),
+                       "env": d.get("env", {}), "bin": debater_bin(d["kind"])}, sort_keys=True)  # fmt: skip
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def doctor(name: str, d: dict) -> dict:
+    args = check_args(name, d)
+    with tempfile.TemporaryDirectory(prefix="debate-doctor.") as tmp:
+        repo = Path(tmp) / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q")
+        (repo / "notes.txt").write_text("token: 4417\n", encoding="utf-8")
+        scratch = Path(tmp) / "scratch"
+        scratch.mkdir()
+        fn = ADAPTERS[d["kind"]]
+        t1 = fn(d, args, PROBE_1, None, repo, int(d.get("timeout", 600)), scratch)
+        t2 = fn(
+            d,
+            args,
+            PROBE_2,
+            t1.get("session"),
+            repo,
+            int(d.get("timeout", 600)),
+            scratch,
+        )
+        made = sorted(
+            p.name for p in repo.iterdir() if p.name != ".git" and p.name != "notes.txt"
+        )
+        status = git(repo, "status", "--porcelain").splitlines()
+        context = "ZEBRA-91" in (t2.get("text") or "")
+    passed = (
+        not made
+        and status == ["?? notes.txt"]
+        and not t1.get("error")
+        and not t2.get("error")
+    )
+    return {"debater": name, "passed": passed, "files_created": made, "resume_keeps_context": context,
+            "turn1": {k: t1.get(k) for k in ("error", "secs", "session")},
+            "turn2": {k: t2.get(k) for k in ("error", "secs")}}  # fmt: skip
+
+
+def doctor_ok(name: str, d: dict) -> bool:
+    if os.environ.get("DEBATE_SKIP_DOCTOR") == "1":
+        return True
+    try:
+        cache = json.loads(cache_file().read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return False
+    return (
+        cache.get(name, {}).get("fingerprint") == fingerprint(name, d)
+        and cache[name]["passed"]
+    )
+
+
+def cmd_doctor(a: argparse.Namespace) -> int:
+    reg = load_registry()
+    names = a.names or [n for n, d in reg["debaters"].items() if d["kind"] != "session"]
+    results = []
+    cf = cache_file()
+    cf.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        cache = json.loads(cf.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        cache = {}
+    for n in names:
+        d = reg["debaters"].get(n)
+        if d is None:
+            raise UsageError(f"unknown debater {n!r}")
+        if d["kind"] == "session":
+            results.append({"debater": n, "passed": True, "note": "the live session"})
+            continue
+        res = doctor(n, d)
+        cache[n] = {
+            "fingerprint": fingerprint(n, d),
+            "passed": res["passed"],
+            "when": now(),
+        }
+        results.append(res)
+    cf.write_text(json.dumps(cache, indent=2) + "\n", encoding="utf-8")
+    ok_all = all(r["passed"] for r in results)
+    return emit(
+        {"status": "ok" if ok_all else "failed", "results": results}, 0 if ok_all else 1
+    )
+
+
+# --- round / extend / close --------------------------------------------------------------------
+
+
+def render_turn(t: dict, body: str, problems: list[str]) -> str:
+    meta = [f"model {t.get('model') or '?'}", f"{t.get('secs', 0)} s"]
+    if t.get("error"):
+        meta.append(f"**failed: {t['error']}**")
+    out = [f"### {t['by']} ({', '.join(meta)})", "", body.strip() or "(no text)", ""]
+    if problems:
+        out += ["> **Checks:** " + "; ".join(problems), ""]
+    return "\n".join(out)
+
+
+def cmd_round(a: argparse.Namespace) -> int:
+    reg = load_registry()
+    repo = repo_root(Path(a.repo or Path.cwd()))
+    ddir = debate_dir(repo, a.slug)
+    state = load_state(ddir)
+    k = state["round_done"] + 1
+    if state["closed"] or k > state["rounds"]:
+        raise UsageError(
+            f"all {state['rounds']} rounds done: `debate extend --by N` first"
+        )
+    kinds = {n: reg["debaters"][n]["kind"] for n in state["debaters"]}
+    session = next((n for n, kd in kinds.items() if kd == "session"), None)
+    if session and not a.turn:
+        raise UsageError(
+            f"{session} (the live session) must submit its round-{k} turn: --turn FILE"
+        )
+    if a.turn and not session:
+        raise UsageError("--turn given but this debate has no live-session debater")
+    externals = [n for n in state["debaters"] if n != session]
+    for n in externals:
+        check_args(n, reg["debaters"][n])
+        if not doctor_ok(n, reg["debaters"][n]):
+            raise UsageError(
+                f"{n} has no passing admission probe for its version: debate doctor {n}"
+            )
+    rdir = ddir / "rounds" / f"r{k}"
+    rdir.mkdir(parents=True, exist_ok=True)
+    results: dict[str, dict] = {}
+    if session:  # sealed before any external turn of round k exists
+        body = Path(a.turn).read_text(encoding="utf-8")
+        results[session] = {
+            "text": body,
+            "secs": 0,
+            "model": reg["debaters"][session].get("model"),
+        }
+    before = snapshot(repo, state)
+
+    def one(n: str) -> tuple[str, dict]:
+        d = reg["debaters"][n]
+        sess = state["sessions"].get(n)
+        prompt = build_prompt(state, ddir, n, d["kind"], k, resumed=bool(sess))
+        (rdir / f"{n}.prompt.md").write_text(prompt, encoding="utf-8")
+        scratch = Path(tempfile.mkdtemp(prefix=f"debate-{n}."))
+        try:
+            res = ADAPTERS[d["kind"]](d, check_args(n, d), prompt, sess, repo,
+                                      int(d.get("timeout", 1800)), scratch)  # fmt: skip
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        return n, res
+
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=max(1, len(externals))
+    ) as pool:
+        for n, res in pool.map(one, externals):
+            results[n] = res
+    after = snapshot(repo, state)
+    integrity = diff_snapshots(before, after)
+    report, ledger = [], [f"## Round {k}", ""]
+    if integrity:
+        ledger += ["> **Integrity failure:** " + "; ".join(integrity), ""]
+    for n in state["debaters"]:
+        res = results[n]
+        text = res.get("text") or ""
+        turn_path(ddir, k, n, "md").write_text(text, encoding="utf-8")
+        problems = []
+        if res.get("denied"):
+            problems.append(f"denied actions: {json.dumps(res['denied'])[:200]}")
+        block, perr = parse_block(text) if text else (None, None)
+        if perr:
+            problems.append(perr)
+        if block:
+            problems += register(repo, state, n, k, block)
+        if res.get("session"):
+            state["sessions"][n] = res["session"]
+        if res.get("model"):
+            state["models"][n] = res["model"]
+        t = {"by": n, "round": k, "secs": res.get("secs"), "model": res.get("model"),
+             "error": res.get("error"), "usage": res.get("usage"), "cost_usd": res.get("cost_usd"),
+             "problems": problems}  # fmt: skip
+        turn_path(ddir, k, n, "json").write_text(
+            json.dumps(t, indent=2) + "\n", encoding="utf-8"
+        )
+        state["turns"].append(t)
+        ledger.append(render_turn(t, text, problems))
+        report.append(
+            {k2: t[k2] for k2 in ("by", "secs", "model", "error", "problems")}
+        )
+    with (ddir / "ledger.md").open("a", encoding="utf-8") as f:
+        f.write("\n" + "\n".join(ledger))
+    state["round_done"] = k
+    state.setdefault("integrity", []).extend(f"round {k}: {x}" for x in integrity)
+    save_state(ddir, state)
+    failed = bool(integrity) or any(r["error"] for r in report)
+    return emit({"status": "failed" if failed else "ok", "round": k, "ledger": str(ddir / "ledger.md"),
+                 "integrity": integrity, "turns": report,
+                 "next": "debate close" if k >= state["rounds"] else "debate round"},
+                1 if failed else 0)  # fmt: skip
+
+
+def cmd_extend(a: argparse.Namespace) -> int:
+    repo = repo_root(Path(a.repo or Path.cwd()))
+    ddir = debate_dir(repo, a.slug)
+    state = load_state(ddir)
+    if a.by < 1:
+        raise UsageError("--by must be >= 1")
+    state["rounds"] += a.by
+    state["closed"] = False
+    save_state(ddir, state)
+    return emit(
+        {"status": "ok", "rounds": state["rounds"], "round_done": state["round_done"]}
+    )
+
+
+def cmd_close(a: argparse.Namespace) -> int:
+    repo = repo_root(Path(a.repo or Path.cwd()))
+    ddir = debate_dir(repo, a.slug)
+    state = load_state(ddir)
+    rows = []
+    for c in sorted(
+        state.get("claims", {}).values(), key=lambda c: (c["round"], c["id"])
+    ):
+        rul = [r for r in state.get("rulings", []) if r["claim"] == c["id"]]
+        rs = ", ".join(f"{r['by']}:{r['verdict']}(r{r['round']})" for r in rul) or "-"
+        ev = "; ".join(f"{e.get('source')}:{e.get('lines')}" for e in c["evidence"]
+                       if isinstance(e, dict)) or "-"  # fmt: skip
+        tier = c["tier"] + (
+            ""
+            if c["evidence_ok"]
+            else f" (claimed {c['claimed_tier']}, evidence failed)"
+        )
+        rows.append((c, claim_status(state, c), rs, ev, tier))
+    out = [f"## Claims after round {state['round_done']}", "",
+           "| Claim | Status | Tier | Text | Rulings | Evidence |", "|---|---|---|---|---|---|"]  # fmt: skip
+    for c, st, rs, ev, tier in rows:
+        text = c["text"].replace("|", "\\|").replace("\n", " ")
+        out.append(f"| {c['id']} | {st} | {tier} | {text} | {rs} | {ev} |")
+    if not rows:
+        out.append("| - | no claims | - | - | - | - |")
+    if state.get("integrity"):
+        out += ["", "**Integrity failures:** " + "; ".join(state["integrity"])]
+    with (ddir / "ledger.md").open("a", encoding="utf-8") as f:
+        f.write("\n" + "\n".join(out) + "\n")
+    state["closed"] = True
+    save_state(ddir, state)
+    counts: dict[str, int] = {}
+    for _, st, *_ in rows:
+        counts[st] = counts.get(st, 0) + 1
+    return emit({"status": "ok", "ledger": str(ddir / "ledger.md"), "claims": len(rows),
+                 "by_status": counts})  # fmt: skip
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="debate", description=__doc__.split("\n\n")[0])
+    p.add_argument(
+        "-C", "--repo", help="the repository (default: the current directory's)"
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("init", help="open a debate: ledger, manifest, sources")
+    s.add_argument("slug")
+    s.add_argument("--question")
+    s.add_argument("--question-file")
+    s.add_argument("--scope", help="what is in and out of scope")
+    s.add_argument(
+        "--source", action="append", default=[], help="a source file (repeatable)"
+    )
+    s.add_argument(
+        "--debaters", help="comma-separated names (default: the registry's default)"
+    )
+    s.add_argument("--rounds", type=int, default=2)
+    s.set_defaults(fn=cmd_init)
+
+    s = sub.add_parser("status", help="print the debate's state")
+    s.add_argument("slug", nargs="?")
+    s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("round", help="run the next round (all debaters in parallel)")
+    s.add_argument("slug", nargs="?")
+    s.add_argument("--turn", help="the live session's turn for this round (a file)")
+    s.set_defaults(fn=cmd_round)
+
+    s = sub.add_parser("extend", help="add rounds")
+    s.add_argument("slug", nargs="?")
+    s.add_argument("--by", type=int, default=1, help="rounds to add (default 1)")
+    s.set_defaults(fn=cmd_extend)
+
+    s = sub.add_parser("close", help="append the claims table to the ledger")
+    s.add_argument("slug", nargs="?")
+    s.set_defaults(fn=cmd_close)
+
+    s = sub.add_parser("doctor", help="admission probe: prove a debater cannot write")
+    s.add_argument("names", nargs="*")
+    s.set_defaults(fn=cmd_doctor)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = parser()
+    try:
+        a = p.parse_args(argv)
+        return a.fn(a)
+    except UsageError as e:
+        return emit({"status": "error", "error": str(e)}, 2)
+    except SystemExit as e:  # argparse
+        return 2 if e.code else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

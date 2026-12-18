@@ -1,0 +1,30 @@
+# Debaters registry for `debate`. $DEBATE_REGISTRY points at another file.
+#
+# A debater is a name plus a kind (the adapter that drives it). A new model on an existing CLI is a
+# new entry; a new CLI is a new kind in scripts/debate. The read-only flags of each kind are added
+# by the adapter itself and cannot be removed here (agy: --mode plan; codex: --sandbox read-only,
+# also on resume; claude: --permission-mode plan); flags that would lift them are refused.
+#
+#   kind     session | agy | codex | claude
+#   args     extra CLI arguments, placed before the prompt
+#   env      extra environment, e.g. CODEX_HOME for a codex seat, CLAUDE_CONFIG_DIR for an account
+#   model    shown in the ledger until a turn reports the model it really used
+#   timeout  seconds for one turn (default 1800)
+
+default = ["claude", "agy", "codex"]
+
+[debaters.claude]
+kind = "session"
+model = "the live Claude Code session"
+
+[debaters.agy]
+kind = "agy"
+args = ["--effort", "high"]
+
+[debaters.codex]
+kind = "codex"
+args = []
+
+[debaters.claude-fresh]
+kind = "claude"
+args = []

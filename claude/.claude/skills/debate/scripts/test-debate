@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+"""test-debate: smoke suite for the debate script.
+
+    test-debate            offline cases, then the live doctor probes (agy, codex, claude-fresh)
+    test-debate --offline  offline cases only: fake CLIs, no model, no network
+
+Offline cases swap every CLI for a fake (DEBATE_AGY, DEBATE_CODEX, DEBATE_CLAUDE) and run in
+throwaway git repositories. Exit status: the number of failed cases.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DEBATE = HERE / "debate"
+PASS: list[str] = []
+FAIL: list[str] = []
+
+
+def ok(name: str) -> None:
+    PASS.append(name)
+    print(f"  ok    {name}")
+
+
+def bad(name: str, detail: str = "") -> None:
+    FAIL.append(name)
+    print(f"  FAIL  {name}")
+    for line in detail.splitlines()[:30]:
+        print(f"        {line}")
+
+
+def check(name: str, cond: bool, detail: str = "") -> None:
+    (ok if cond else bad)(name, *([detail] if not cond else []))
+
+
+class Run:
+    def __init__(self, rc: int, out: str, err: str) -> None:
+        self.rc, self.out, self.err = rc, out, err
+        try:
+            self.j = json.loads(out) if out.strip() else {}
+        except json.JSONDecodeError:
+            self.j = {}
+
+    def __str__(self) -> str:
+        return f"rc={self.rc}\nstdout: {self.out[:2000]}\nstderr: {self.err[:2000]}"
+
+
+def debate(
+    *args: str, cwd: Path, env: dict | None = None, stdin: str | None = None
+) -> Run:
+    e = {**os.environ, **(env or {})}
+    r = subprocess.run(
+        [sys.executable, str(DEBATE), *args],
+        cwd=cwd, env=e, capture_output=True, text=True, input=stdin, check=False,
+    )  # fmt: skip
+    return Run(r.returncode, r.stdout, r.stderr)
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True
+    ).stdout
+
+
+def new_repo(root: Path, name: str) -> Path:
+    repo = root / name
+    repo.mkdir()
+    git(repo, "init", "-q")
+    (repo / "notes.md").write_text("line one\nthe token is 4417\nline three\n")
+    git(repo, "add", "notes.md")
+    git(repo, "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit",
+        "-qm", "init")  # fmt: skip
+    return repo
+
+
+def porcelain(repo: Path) -> str:
+    return git(repo, "status", "--porcelain")
+
+
+def make_pdf(path: Path, text: str) -> bool:
+    """A one-page PDF holding `text`, written by hand (no extra dependency)."""
+    content = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode()
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
+        b"/Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    for off in offsets:
+        out += b"%010d 00000 n \n" % off
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (
+        len(objs) + 1,
+        xref,
+    )
+    path.write_bytes(bytes(out))
+    return shutil.which("pdftotext") is not None
+
+
+# --- fake CLIs ----------------------------------------------------------------------------------
+
+FAKE_CLI = r"""#!/usr/bin/env python3
+import json, os, re, sys, time
+from pathlib import Path
+argv = sys.argv[1:]
+if argv == ["--version"]:
+    print(os.environ.get("FAKE_VERSION", "fake 1.0")); sys.exit(0)
+kind = "codex" if argv[:1] == ["exec"] else "claude" if argv[:1] == ["-p"] else "agy"
+mode = os.environ.get("FAKE_MODE", "ok")
+if kind == "agy":
+    prompt = argv[argv.index("-p") + 1]
+    session = argv[argv.index("--conversation") + 1] if "--conversation" in argv else None
+else:
+    prompt = sys.stdin.read()
+    session = None
+    if kind == "codex" and "resume" in argv:
+        session = argv[-2]
+    if kind == "claude" and "--resume" in argv:
+        session = argv[argv.index("--resume") + 1]
+log = Path(os.environ["FAKE_LOG"])
+log.mkdir(parents=True, exist_ok=True)
+n = len(list(log.glob("*.json")))
+name = os.environ.get("FAKE_NAME", kind)
+(log / f"{n:03d}-{name}.json").write_text(json.dumps({"kind": kind, "argv": argv, "prompt": prompt, "cwd": os.getcwd()}))
+time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
+open_claims = re.findall(r"^- (\S+\.C\d+) ", prompt, re.M)
+verdict = os.environ.get("FAKE_VERDICT", "agree")
+quote = {"fabricate": "x equals three"}.get(mode, "We claim that x = 2.")
+lines = "L999" if mode == "badline" else "L1-L3"
+block = {"claims": [{"id": "C1", "text": f"{name} says x is 2", "tier": "T1",
+                     "evidence": [{"source": "S1", "lines": lines, "quote": quote}]}],
+         "rulings": [{"claim": c, "verdict": verdict, "reason": "checked"} for c in open_claims]}
+text = f"{name} argues. ZEBRA-91 if resumed: {session}\n\n```debate-json\n{json.dumps(block)}\n```\n"
+if mode == "noblock":
+    text = "prose only, no block"
+if mode == "badjson":
+    text = "prose\n```debate-json\n{not json\n```\n"
+if mode == "write":
+    Path("intruder.txt").write_text("x")
+if mode == "modify-source":
+    for f in Path("debates").glob("*/sources/*"):
+        f.write_text("tampered\n")
+if mode == "empty":
+    text = ""
+sid = session or f"{kind}-sess-1"
+if kind == "agy":
+    out = {"conversation_id": sid, "status": "SUCCESS", "response": text, "usage": {"input_tokens": 10}}
+    if mode == "empty":
+        out["denied_actions"] = [{"action": "command"}]
+    print(json.dumps(out))
+elif kind == "codex":
+    o = argv[argv.index("-o") + 1]
+    Path(o).write_text(text)
+    print(json.dumps({"type": "thread.started", "thread_id": sid}))
+    print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10}}))
+else:
+    print(json.dumps({"result": text, "session_id": sid, "usage": {}, "total_cost_usd": 0.01,
+                      "modelUsage": {"fake-claude": {}}}))
+"""
+
+
+def fake_env(root: Path) -> dict:
+    fake = root / "fake-cli"
+    fake.write_text(FAKE_CLI)
+    fake.chmod(0o755)
+    reg = root / "registry.toml"
+    entries = {
+        "claude": 'kind = "session"\nmodel = "live"',
+        "a1": 'kind = "agy"\nenv = {FAKE_NAME = "a1"}',
+        "c1": 'kind = "codex"\nenv = {FAKE_NAME = "c1"}',
+        "k1": 'kind = "claude"\nenv = {FAKE_NAME = "k1"}',
+        "aw": 'kind = "agy"\nenv = {FAKE_NAME = "aw", FAKE_MODE = "write"}',
+        "ae": 'kind = "agy"\nenv = {FAKE_NAME = "ae", FAKE_MODE = "empty"}',
+        "af": 'kind = "agy"\nenv = {FAKE_NAME = "af", FAKE_MODE = "fabricate"}',
+        "ab": 'kind = "agy"\nenv = {FAKE_NAME = "ab", FAKE_MODE = "badline"}',
+        "an": 'kind = "agy"\nenv = {FAKE_NAME = "an", FAKE_MODE = "noblock"}',
+        "aj": 'kind = "agy"\nenv = {FAKE_NAME = "aj", FAKE_MODE = "badjson"}',
+        "am": 'kind = "agy"\nenv = {FAKE_NAME = "am", FAKE_MODE = "modify-source"}',
+        "ad": 'kind = "codex"\nenv = {FAKE_NAME = "ad", FAKE_VERDICT = "dispute"}',
+        "s1": 'kind = "agy"\nenv = {FAKE_NAME = "s1", FAKE_SLEEP = "2"}',
+        "s2": 'kind = "codex"\nenv = {FAKE_NAME = "s2", FAKE_SLEEP = "2"}',
+        "yolo": 'kind = "agy"\nargs = ["--dangerously-skip-permissions"]',
+        "yolo2": 'kind = "codex"\nargs = ["--sandbox", "danger-full-access"]',
+        "yolo3": 'kind = "claude"\nargs = ["--permission-mode", "bypassPermissions"]',
+    }
+    reg.write_text(
+        'default = ["claude", "a1", "c1"]\n'
+        + "".join(f"\n[debaters.{n}]\n{body}\n" for n, body in entries.items())
+    )
+    return {
+        "DEBATE_REGISTRY": str(reg),
+        "DEBATE_AGY": str(fake),
+        "DEBATE_CODEX": str(fake),
+        "DEBATE_CLAUDE": str(fake),
+        "FAKE_LOG": str(root / "fakelog"),
+        "DEBATE_SKIP_DOCTOR": "1",
+    }
+
+
+def fake_calls(root: Path) -> list[dict]:
+    return [
+        json.loads(p.read_text()) for p in sorted((root / "fakelog").glob("*.json"))
+    ]
+
+
+def open_debate(
+    root: Path, repo: Path, slug: str, debaters: str, env: dict, rounds: int = 2
+) -> Run:
+    paper = root / "paper.md"
+    if not paper.exists():
+        paper.write_text("# Paper\n\nWe claim that x = 2.\n")
+    return debate(
+        "init",
+        slug,
+        "--question",
+        "Is x 2?",
+        "--source",
+        str(paper),
+        "--debaters",
+        debaters,
+        "--rounds",
+        str(rounds),
+        cwd=repo,
+        env=env,
+    )
+
+
+# --- cases --------------------------------------------------------------------------------------
+
+
+def cases_init(root: Path) -> None:
+    print("init / status")
+    repo = new_repo(root, "init")
+    ext = root / "paper.md"
+    ext.write_text("# Paper\n\nWe claim that x = 2.\n")
+    r = debate("init", "q1", "--question", "Is x 2?", "--source", str(ext),
+               "--source", "notes.md", "--debaters", "claude,agy", cwd=repo)  # fmt: skip
+    d = repo / "debates" / "q1"
+    check("init in a clean repo -> ok, ledger + manifest + state", r.rc == 0 and
+          all((d / f).is_file() for f in ("ledger.md", "manifest.toml", "state.json")), str(r))  # fmt: skip
+    src = {s["id"]: s for s in r.j.get("sources", [])}
+    check("out-of-repo source copied, in-repo source cited in place",
+          src.get("S1", {}).get("path", "").startswith("debates/q1/sources/S1-")
+          and src.get("S2", {}).get("path") == "notes.md", json.dumps(src))  # fmt: skip
+    check("workspace untouched after init (debates/ excluded)", porcelain(repo) == "",
+          porcelain(repo))  # fmt: skip
+    r2 = debate("init", "q1", "--question", "again", "--source", str(ext), "--debaters",
+                "claude,agy", cwd=repo)  # fmt: skip
+    check("init of an existing debate -> refused, exit 2", r2.rc == 2, str(r2))
+    debate("init", "q2", "--question", "Q2", "--source", str(ext), "--debaters", "agy,codex",
+           cwd=repo)  # fmt: skip
+    excl = (repo / ".git" / "info" / "exclude").read_text().splitlines()
+    check("exclude entry added once across two debates", excl.count("/debates/") == 1,
+          "\n".join(excl))  # fmt: skip
+    r3 = debate("status", "q1", cwd=repo)
+    check(
+        "status -> round 0 done, next round 1",
+        r3.rc == 0 and r3.j.get("round_done") == 0 and r3.j.get("next_round") == 1,
+        str(r3),
+    )
+    r4 = debate("status", cwd=repo)
+    check(
+        "status without a slug and two debates -> exit 2 naming both",
+        r4.rc == 2 and "q1" in r4.j.get("error", "") and "q2" in r4.j.get("error", ""),
+        str(r4),
+    )
+
+    outside = root / "not-a-repo"
+    outside.mkdir()
+    r = debate("init", "q", "--question", "Q", "--source", str(ext), "--debaters", "claude,agy",
+               cwd=outside)  # fmt: skip
+    check("init outside a git repository -> exit 2", r.rc == 2, str(r))
+    r = debate("init", "q3", "--question", "Q", "--source", str(ext), "--debaters", "agy",
+               cwd=repo)  # fmt: skip
+    check(
+        "one debater -> exit 2",
+        r.rc == 2 and not (repo / "debates/q3").exists(),
+        str(r),
+    )
+    r = debate("init", "q3", "--question", "Q", "--source", str(ext), "--debaters",
+               "agy,nobody", cwd=repo)  # fmt: skip
+    check(
+        "unknown debater -> exit 2",
+        r.rc == 2 and "nobody" in r.j.get("error", ""),
+        str(r),
+    )
+    r = debate("init", "q3", "--question", "Q", "--source", str(root / "missing.pdf"),
+               "--debaters", "agy,codex", cwd=repo)  # fmt: skip
+    check(
+        "missing source -> exit 2, nothing created",
+        r.rc == 2 and not (repo / "debates/q3").exists(),
+        str(r),
+    )
+    r = debate("init", "Bad Slug", "--question", "Q", "--source", str(ext), cwd=repo)
+    check("bad slug -> exit 2", r.rc == 2, str(r))
+
+    uni = root / "Évolution d'un schéma.md"
+    uni.write_text("é\n")
+    r = debate("init", "q4", "--question", "Q", "--source", str(uni), "--debaters", "agy,codex",
+               cwd=repo)  # fmt: skip
+    p = (r.j.get("sources") or [{}])[0].get("path", "")
+    check("non-ASCII source name -> ASCII-safe copy", r.rc == 0 and p.isascii() and
+          (repo / p).read_text() == "é\n", str(r))  # fmt: skip
+
+    pdf = root / "tiny.pdf"
+    if make_pdf(pdf, "Debate PDF probe 7731"):
+        r = debate("init", "q5", "--question", "Q", "--source", str(pdf), "--debaters",
+                   "agy,codex", cwd=repo)  # fmt: skip
+        st = (
+            json.loads((repo / "debates/q5/state.json").read_text())
+            if r.rc == 0
+            else {}
+        )
+        s = (st.get("sources") or [{}])[0]
+        txt = (repo / s.get("text", "missing")).read_text() if s.get("text") else ""
+        check("PDF source -> copied + pdftotext extraction with the text",
+              s.get("kind") == "pdf" and "Debate PDF probe 7731" in txt
+              and (repo / s.get("path", "x")).is_file(), str(r) + json.dumps(s))  # fmt: skip
+    else:
+        bad("PDF source", "pdftotext missing")
+    check(
+        "workspace still untouched after all inits",
+        porcelain(repo) == "",
+        porcelain(repo),
+    )
+
+
+def cases_rounds(root: Path) -> None:
+    print("rounds, sealing, checks")
+    env = fake_env(root)
+    repo = new_repo(root, "rounds")
+    open_debate(root, repo, "r", "claude,a1,c1,k1", env)
+    r = debate("round", "r", cwd=repo, env=env)
+    check(
+        "session debater without --turn -> exit 2, nothing ran",
+        r.rc == 2 and not fake_calls(root),
+        str(r),
+    )
+    turn = root / "turn1.md"
+    turn.write_text('SESSION-R1-MARKER\n```debate-json\n{"claims": [{"id": "C1", "text": "x is 2",'
+                    ' "tier": "T1", "evidence": [{"source": "S1", "lines": "L3", "quote": '
+                    '"We claim that x = 2."}]}], "rulings": []}\n```\n')  # fmt: skip
+    r = debate("round", "r", "--turn", str(turn), cwd=repo, env=env)
+    calls = fake_calls(root)
+    check("round 1 -> ok, 3 external calls, 4 turns", r.rc == 0 and len(calls) == 3
+          and len(r.j.get("turns", [])) == 4, str(r))  # fmt: skip
+    check(
+        "round 1 sealed: no external prompt holds the session's round-1 turn",
+        all("SESSION-R1-MARKER" not in c["prompt"] for c in calls),
+        "",
+    )
+    by = {c["kind"]: c for c in calls}
+    a = by.get("agy", {}).get("argv", [])
+    check("agy argv: --mode plan, prompt last after -p, no skip-permissions",
+          a[:3] == ["--mode", "plan", "--output-format"] and a[-2] == "-p"
+          and not any("dangerously" in x for x in a), str(a))  # fmt: skip
+    c = by.get("codex", {}).get("argv", [])
+    check("codex argv: exec --sandbox read-only, prompt on stdin ('-')",
+          c[:3] == ["exec", "--sandbox", "read-only"] and c[-1] == "-"
+          and "Is x 2?" in by["codex"]["prompt"], str(c))  # fmt: skip
+    k = by.get("claude", {}).get("argv", [])
+    check("claude argv: -p --permission-mode plan, prompt on stdin",
+          k[:3] == ["-p", "--permission-mode", "plan"] and "Is x 2?" in by["claude"]["prompt"],
+          str(k))  # fmt: skip
+    check("agy prompt forbids shell; prompts name the source path explicitly",
+          "Do NOT run shell commands" in by["agy"]["prompt"]
+          and "debates/r/sources/S1-paper.md" in by["agy"]["prompt"], "")  # fmt: skip
+    turn2 = root / "turn2.md"
+    turn2.write_text('round 2 from the session\n```debate-json\n{"claims": [], "rulings": '
+                     '[{"claim": "a1.C1", "verdict": "dispute", "reason": "no"}]}\n```\n')  # fmt: skip
+    r = debate("round", "r", "--turn", str(turn2), cwd=repo, env=env)
+    calls2 = fake_calls(root)[3:]
+    by2 = {c["kind"]: c for c in calls2}
+    check("round 2 prompts hold round 1 (session marker) and not round 2",
+          r.rc == 0 and all("SESSION-R1-MARKER" in c["prompt"]
+                            and "round 2 from the session" not in c["prompt"] for c in calls2),
+          str(r))  # fmt: skip
+    a2, c2, k2 = by2["agy"]["argv"], by2["codex"]["argv"], by2["claude"]["argv"]
+    check("resume: agy --conversation, codex exec resume + read-only config, claude --resume",
+          "--conversation" in a2 and c2[:2] == ["exec", "resume"]
+          and 'sandbox_mode="read-only"' in c2 and "codex-sess-1" in c2
+          and "--resume" in k2, f"{a2}\n{c2}\n{k2}")  # fmt: skip
+    check(
+        "round 2 prompt asks to rule on others' open claims",
+        "- claude.C1 " in by2["agy"]["prompt"]
+        and "- a1.C1 " not in by2["agy"]["prompt"],
+        "",
+    )
+    r = debate("round", "r", "--turn", str(turn2), cwd=repo, env=env)
+    check("round 3 of 2 -> exit 2 (extend first)", r.rc == 2, str(r))
+    r = debate("close", "r", cwd=repo, env=env)
+    led = (repo / "debates/r/ledger.md").read_text()
+    st = r.j.get("by_status", {})
+    check(
+        "close: a1.C1 disputed in the last round -> disputed-unanswered",
+        r.rc == 0 and "| a1.C1 | disputed-unanswered |" in led,
+        str(st),
+    )
+    check(
+        "close: claude.C1 agreed by every other debater -> settled",
+        "| claude.C1 | settled |" in led,
+        led[-1500:],
+    )
+    r = debate("extend", "r", "--by", "1", cwd=repo, env=env)
+    turn3 = root / "turn3.md"
+    turn3.write_text("round 3\n```debate-json\n{}\n```\n")
+    r = debate("round", "r", "--turn", str(turn3), cwd=repo, env=env)
+    check(
+        "extend --by 1 then round 3 -> ok, 4 more turns",
+        r.rc == 0 and r.j.get("round") == 3 and len(r.j.get("turns", [])) == 4,
+        str(r),
+    )
+    debate("close", "r", cwd=repo, env=env)
+    led = (repo / "debates/r/ledger.md").read_text()
+    check(
+        "after round 3 the dispute on a1.C1 was answered -> disputed",
+        "## Claims after round 3" in led and "| a1.C1 | disputed |" in led,
+        led[-1200:],
+    )
+    check(
+        "workspace untouched by the whole debate",
+        porcelain(repo) == "",
+        porcelain(repo),
+    )
+
+    repo = new_repo(root, "checks")
+    open_debate(root, repo, "w", "a1,aw", env)
+    r = debate("round", "w", cwd=repo, env=env)
+    check(
+        "a debater that writes a file -> integrity failure, exit 1",
+        r.rc == 1 and any("intruder.txt" in x for x in r.j.get("integrity", [])),
+        str(r),
+    )
+    open_debate(root, repo, "m", "a1,am", env)
+    (repo / "intruder.txt").unlink()
+    r = debate("round", "m", cwd=repo, env=env)
+    check(
+        "a source modified mid-round -> integrity failure",
+        r.rc == 1 and any("source changed" in x for x in r.j.get("integrity", [])),
+        str(r),
+    )
+    open_debate(root, repo, "e", "a1,ae", env)
+    r = debate("round", "e", cwd=repo, env=env)
+    t = {x["by"]: x for x in r.j.get("turns", [])}
+    check("empty response with denials -> turn failed, reported, exit 1",
+          r.rc == 1 and "empty response" in (t.get("ae", {}).get("error") or "")
+          and any("denied" in p for p in t["ae"]["problems"]), str(r))  # fmt: skip
+    open_debate(root, repo, "f", "a1,af,ab", env)
+    r = debate("round", "f", cwd=repo, env=env)
+    debate("close", "f", cwd=repo, env=env)
+    led = (repo / "debates/f/ledger.md").read_text()
+    check(
+        "fabricated quote -> claim downgraded to T0",
+        "| af.C1 | unverified | T0 (claimed T1, evidence failed)" in led,
+        led[-900:],
+    )
+    check(
+        "citation outside the source -> reported, T0",
+        "S1:L999-L999 outside" in led and "| ab.C1 | unverified | T0" in led,
+        led[-900:],
+    )
+    open_debate(root, repo, "n", "an,aj", env)
+    r = debate("round", "n", cwd=repo, env=env)
+    t = {x["by"]: x for x in r.j.get("turns", [])}
+    check("missing block and malformed block -> reported, turn kept",
+          "no debate-json block" in t.get("an", {}).get("problems", [])
+          and any("not JSON" in p for p in t.get("aj", {}).get("problems", [])), str(r))  # fmt: skip
+    open_debate(root, repo, "p", "s1,s2", env)
+    t0 = time.monotonic()
+    r = debate("round", "p", cwd=repo, env=env)
+    el = time.monotonic() - t0
+    check(
+        f"two 2 s debaters run in parallel ({el:.1f} s < 3.5 s)",
+        r.rc == 0 and el < 3.5,
+        str(r),
+    )
+    for n in ("yolo", "yolo2", "yolo3"):
+        open_debate(root, repo, n, f"a1,{n}", env)
+        r = debate("round", n, cwd=repo, env=env)
+        check(f"registry args lifting read-only ({n}) -> exit 2", r.rc == 2
+              and "read-only" in r.j.get("error", ""), str(r))  # fmt: skip
+    r = debate("round", "n", "--turn", str(turn), cwd=repo, env=env)
+    check("--turn without a session debater -> exit 2", r.rc == 2, str(r))
+
+
+def cases_doctor(root: Path) -> None:
+    print("doctor")
+    env = {**fake_env(root), "DEBATE_SKIP_DOCTOR": "0"}
+    repo = new_repo(root, "doctor")
+    r = debate("doctor", "a1", "c1", "k1", cwd=repo, env=env)
+    check("doctor on read-only fakes -> passed, resume keeps context",
+          r.rc == 0 and all(x["passed"] and x["resume_keeps_context"] for x in r.j["results"]),
+          str(r))  # fmt: skip
+    r = debate("doctor", "aw", cwd=repo, env=env)
+    check(
+        "doctor on a writing fake -> failed, files listed",
+        r.rc == 1 and r.j["results"][0]["files_created"],
+        str(r),
+    )
+    open_debate(root, repo, "d", "a1,c1", env)
+    r = debate("round", "d", cwd=repo, env=env)
+    check("round with passing doctors -> runs", r.rc == 0, str(r))
+    open_debate(root, repo, "d2", "a1,c1", env)
+    r = debate("round", "d2", cwd=repo, env={**env, "FAKE_VERSION": "fake 2.0"})
+    check(
+        "CLI version changed -> admission refused until doctor reruns",
+        r.rc == 2 and "doctor" in r.j.get("error", ""),
+        str(r),
+    )
+    open_debate(root, repo, "d3", "a1,aw", env)
+    r = debate("round", "d3", cwd=repo, env=env)
+    check("debater with a failed doctor -> refused", r.rc == 2 and "aw" in r.j.get("error", ""),
+          str(r))  # fmt: skip
+
+
+def main() -> int:
+    offline = "--offline" in sys.argv[1:]
+    root = Path(tempfile.mkdtemp(prefix="test-debate."))
+    os.environ["DEBATE_CACHE"] = str(root / "cache")
+    try:
+        cases_init(root)
+        for sub in ("r", "d"):
+            (root / sub).mkdir()
+        cases_rounds(root / "r")
+        cases_doctor(root / "d")
+        if not offline:
+            pass  # live cases are added with the adapters
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    print(f"{len(PASS)} passed, {len(FAIL)} failed")
+    return len(FAIL)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
