@@ -50,6 +50,10 @@ CELL_SPLIT_RE = re.compile(r"(?<!\\)\|")
 STATUS = {"todo": "⬜", "wip": "🔄", "done": "✅", "blocked": "⏸", "dropped": "➖"}  # noqa: RUF001
 SYMBOLS = set(STATUS.values())
 STEP_FIELDS = ("Goal", "Gate", "Docs", "Commit")
+# a step's Docs field names its figures or animations (and so the script that draws them), or says why it has none:
+# docs filled with tables and prose only were the recurring omission (adam#178 3.5, 3.6, 2026-12-17)
+FIGURE_RE = re.compile(r"figure|animation|\.(?:png|jpe?g|gif|svg|mp4|webm)\b", re.I)
+NO_FIGURE_RE = re.compile(r"\bno figures?\s*:\s*\S", re.I)
 SIZE_WARN, SIZE_MAX = 40_000, 60_000  # GitHub rejects bodies over 65,536 characters
 
 
@@ -324,6 +328,10 @@ def check_rows(body: str, rows: list[Row], err: list[str], warn: list[str]) -> N
         gate = re.search(r"\*\*Gate:\*\*(.*?)(?=\n\s*[-*]\s+\*\*\w[\w ]*:\*\*|\Z)", sec, re.S)
         if gate and "`" not in gate[1]:
             warn.append(f"{r.ident}: the gate names no command (no backticks): make it runnable")
+        docs = re.search(r"\*\*Docs:\*\*(.*?)(?=\n\s*[-*]\s+\*\*\w[\w ]*:\*\*|\Z)", sec, re.S)
+        if r.status != STATUS["done"] and docs and not (FIGURE_RE.search(docs[1]) or NO_FIGURE_RE.search(docs[1])):
+            err.append(f"{r.ident}: the **Docs:** field names no figure or animation and no script drawing one: name "
+                       "them, or write 'no figure: <reason>'")
 
 
 def has_block(body: str) -> bool:

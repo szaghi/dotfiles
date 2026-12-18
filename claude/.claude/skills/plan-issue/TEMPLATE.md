@@ -56,7 +56,7 @@ A step is ✅ only when all of these hold, plus its own gate:
 - **Goal:** <the one outcome of this step>
 - **Changes:** `<files or modules touched>`
 - **Gate:** `<exact commands>`; pass when <a criterion that can fail: counts, tolerances, timings>.
-- **Docs:** <pages created or updated in this same step; figures or animations, and the script that produces them>
+- **Docs:** <pages created or updated in this same step>; figures: <names>, drawn by `<the command>` (or `no figure: <reason>`)
 - **Commit:** `<type(scope): subject>`
 - **Depends on:** <step ids, or none>
 

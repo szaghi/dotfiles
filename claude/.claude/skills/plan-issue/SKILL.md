@@ -20,8 +20,11 @@ is the only editor of these issues. REF is `owner/repo#N`, `#N` or the issue URL
    are no longer done; `--force` only when the owner asked for that removal.
 4. **Every gate can fail.** A gate is commands plus a pass criterion with a number or an exact outcome
    (counts, tolerances, timings against a named baseline). "Tests pass" or "docs updated" is not a gate.
-5. **Docs move with the code.** Each step names the pages it changes and the figures or animations it
-   produces (with the script that regenerates them). Docs left for "a final step" are not docs in sync.
+5. **Docs move with the code, with figures.** Each step names the pages it changes and the figures or animations it
+   produces, with the script that regenerates them; a step that has none says `no figure: <reason>`. The lint refuses
+   an open step whose Docs field does neither. A step with a verification or measurement gate is not done until its
+   figures are on its pages: a results table is not a figure. Pages state the current method and results; the
+   history of variants stays in the issue's comments. Docs left for "a final step" are not docs in sync.
 6. Bodies stay under 40,000 characters (the lint warns; GitHub's hard limit is 65,536). Long rationale
    belongs in the repository docs, linked from the issue.
 
