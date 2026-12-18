@@ -60,6 +60,15 @@ All shared development workflows and slash-command adapters are exposed as skill
 | `semantic-commit` | Collect repository Git state, stage unambiguous session files when the index is empty, and print a Conventional Commits message plus changelog preview for the owner to commit. |
 | `capture-findings` | Harvest durable findings from the session and branch across repo docs, repo agent config, global `CLAUDE.md`, and project memory, waiting for approval before any edit. |
 
+## agy as a debater
+
+The [`debate`](/claude/debate) skill runs agy headless as a read-only debater:
+`agy --mode plan --output-format json -p <prompt>`, resumed with `--conversation <id>`. The prompt
+must be the last argument, since `-p` takes the next token as its value. Headless plan mode denies
+every shell command, and a denial ends the turn, so debate prompts tell agy to use only its
+file-reading tool. agy's `read_file` reads PDFs natively. Without `--mode plan`, headless `-p`
+auto-approves file writes and shell commands.
+
 ## Deployment details
 
 `dotify.sh` deploys `antigravity` with Stow's `--no-folding` flag so `~/.gemini/`, `~/.gemini/config/`, and `~/.gemini/antigravity-cli/` stay real directories. Antigravity writes its own OAuth state (`config.json`, mode `0600`), installation ID, conversation transcripts, logs, and writable `settings.json` outside the repository alongside the stowed links.

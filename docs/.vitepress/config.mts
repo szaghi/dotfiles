@@ -99,6 +99,7 @@ const claudeGroups = [
       { text: 'Delegating to an executor', link: '/claude/delegate' },
       { text: 'Executors',                 link: '/claude/executors' },
       { text: 'Executor benchmarks',       link: '/claude/executor-benchmarks' },
+      { text: 'Multi-party debates',       link: '/claude/debate' },
     ],
   },
 ]
