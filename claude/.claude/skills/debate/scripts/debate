@@ -1048,6 +1048,25 @@ def retry_turn(a: argparse.Namespace, reg: dict, repo: Path, ddir: Path, state: 
     return run_round(reg, repo, ddir, state, k, [n], {}, f"## Round {k}: retry of {n}")
 
 
+def cmd_prompt(a: argparse.Namespace) -> int:
+    """Print, as plain text, the prompt a debater gets for the next round: the rules, the question,
+    the sources, the earlier rounds and its open claims. Built from rounds < k only, so reading it
+    before writing the live session's turn keeps the round sealed."""
+    reg = load_registry()
+    repo = repo_root(Path(a.repo or Path.cwd()))
+    ddir = debate_dir(repo, a.slug)
+    state = load_state(ddir)
+    kinds = {n: reg["debaters"][n]["kind"] for n in state["debaters"]}
+    name = a.as_ or next((n for n, kd in kinds.items() if kd == "session"), None)
+    if name not in kinds:
+        raise UsageError(
+            f"--as takes a debater of this debate: {', '.join(state['debaters'])}"
+        )
+    k = state["round_done"] + 1
+    sys.stdout.write(build_prompt(state, ddir, name, kinds[name], k, resumed=False))
+    return 0
+
+
 def cmd_extend(a: argparse.Namespace) -> int:
     repo = repo_root(Path(a.repo or Path.cwd()))
     ddir = debate_dir(repo, a.slug)
@@ -1136,6 +1155,13 @@ def parser() -> argparse.ArgumentParser:
         "--retry", metavar="NAME", help="run NAME's turn of the last round again"
     )
     s.set_defaults(fn=cmd_round)
+
+    s = sub.add_parser("prompt", help="print the next round's prompt (plain text)")
+    s.add_argument("slug", nargs="?")
+    s.add_argument(
+        "--as", dest="as_", metavar="NAME", help="the debater (default: the session)"
+    )
+    s.set_defaults(fn=cmd_prompt)
 
     s = sub.add_parser("extend", help="add rounds")
     s.add_argument("slug", nargs="?")

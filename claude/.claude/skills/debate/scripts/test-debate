@@ -357,6 +357,10 @@ def cases_rounds(root: Path) -> None:
         r.rc == 2 and not fake_calls(root),
         str(r),
     )
+    r = debate("prompt", "r", cwd=repo, env=env)
+    check("prompt (session, round 1) -> rules, question, sources, plain text",
+          r.rc == 0 and "debate-json" in r.out and "Is x 2?" in r.out
+          and "debates/r/sources/S1-paper.md" in r.out, r.out[:500])  # fmt: skip
     turn = root / "turn1.md"
     turn.write_text('SESSION-R1-MARKER\n```debate-json\n{"claims": [{"id": "C1", "text": "x is 2",'
                     ' "tier": "T1", "evidence": [{"source": "S1", "lines": "L3", "quote": '
@@ -386,6 +390,10 @@ def cases_rounds(root: Path) -> None:
     check("agy prompt forbids shell; prompts name the source path explicitly",
           "Do NOT run shell commands" in by["agy"]["prompt"]
           and "debates/r/sources/S1-paper.md" in by["agy"]["prompt"], "")  # fmt: skip
+    r = debate("prompt", "r", "--as", "claude", cwd=repo, env=env)
+    check("prompt before round 2 holds round 1, not round 2, and a1's open claim",
+          "- a1.C1 " in r.out and "## Round 1" in r.out and "## Round 2" not in r.out,
+          r.out[-500:])  # fmt: skip
     turn2 = root / "turn2.md"
     turn2.write_text('round 2 from the session\n```debate-json\n{"claims": [], "rulings": '
                      '[{"claim": "a1.C1", "verdict": "dispute", "reason": "no"}]}\n```\n')  # fmt: skip
